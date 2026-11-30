@@ -1,52 +1,103 @@
-# Prerequisites
+# ==============================================================================
+# STM32 / STM32CubeIDE / STM32CubeMX standard .gitignore
+# Tracked project files to keep in Git:
+#   Core/, Drivers/, *.ioc, *.ld, .project, .cproject, .mxproject
+# ==============================================================================
+
+# Build directories (STM32CubeIDE, CMake, STM32CubeCLT)
+Debug/
+Release/
+[Bb]uild/
+out/
+cmake-build-*/
+
+# Prerequisites & dependency files
 *.d
+*.dep
 
-# Object files
+# Object & archive files
 *.o
-*.ko
 *.obj
-*.elf
-
-# Linker output
-*.ilk
-*.map
-*.exp
-
-# Precompiled Headers
-*.gch
-*.pch
-
-# Libraries
-*.lib
 *.a
+*.lib
 *.la
 *.lo
 
-# Shared objects (inc. Windows DLLs)
-*.dll
-*.so
-*.so.*
-*.dylib
+# Precompiled headers
+*.gch
+*.pch
 
-# Executables
-*.exe
-*.out
-*.app
-*.i*86
-*.x86_64
-*.hex
-
-# Debug files
-*.dSYM/
+# Compiler analysis outputs (GCC -fstack-usage / -fcyclomatic-complexity)
 *.su
-*.idb
-*.pdb
+*.cyclo
 
-# Kernel Module Compile Results
-*.mod*
-*.cmd
-.tmp_versions/
-modules.order
-Module.symvers
-Mkfile.old
-dkms.conf
+# Linker, binary & disassembly outputs
+*.elf
+*.axf
+*.bin
+*.hex
+*.ihex
+*.srec
+*.s19
+*.mot
+*.out
+*.exe
+*.map
+*.list
+*.lst
+*.lss
+*.sym
+*.dmp
+*.ilk
+*.exp
+*.pdb
+*.idb
+*.dSYM/
+
+# Generated Eclipse/CubeIDE makefile fragments (inside build configs)
+objects.list
+objects.mk
+sources.mk
+subdir.mk
+
+# STM32CubeIDE / Eclipse CDT workspace & user-specific settings
+.metadata/
+.settings/
+.externalToolBuilders/
+.loadpath
+.recommenders/
+*.launch
+*.pydevproject
+
+# STM32CubeMX temporary & backup files
+mx.scratch
+*.ioc.bak
+# Uncomment to ignore .mxproject and regenerate it locally from the .ioc file:
+# .mxproject
+
+# CMake / clangd / VS Code caches
+CMakeFiles/
+CMakeCache.txt
+cmake_install.cmake
+compile_commands.json
+.cache/
+.vscode/ipch/
+
+# Other STM32 toolchains (Keil MDK-ARM / IAR EWARM)
+MDK-ARM/Listings/
+MDK-ARM/Objects/
+*.uvoptx
+*.uvguix.*
+EWARM/settings/
+
+# Logs, backups & temporary files
+*.log
+*.bak
+*.tmp
+*.swp
+*~
+
+# OS generated files
+.DS_Store
+Thumbs.db
+desktop.ini
