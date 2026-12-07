@@ -23,7 +23,7 @@
 #define RX_DMA_SZ     128U
 #define RX_RING_SZ    256U
 #define CMD_LINE_SZ   160U
-#define TX_JSON_SZ    320U
+#define TX_JSON_SZ    512U
 #define CRC32_HEX_LEN 8U
 
 /* DMA fills dmaRxBuf until IDLE/TC; ISR pushes bytes into rxRing for main-loop line assembly. */
@@ -287,12 +287,14 @@ static void handle_command(char *line, uint8_t *ptBuf, uint8_t *workBuf, size_t 
 		send_json_frame(
 				"{\"cmd\":\"bench\",\"status\":\"ok\",\"algo\":\"%s\",\"mode\":\"%s\","
 				"\"dir\":\"%s\",\"size\":%lu,\"iters\":%lu,"
-				"\"min_cyc\":%lu,\"avg_cyc\":%lu,\"max_cyc\":%lu,\"ovh_cyc\":%lu,"
-				"\"min_us\":%lu,\"avg_us\":%lu,\"max_us\":%lu}",
+				"\"min_cyc\":%lu,\"med_cyc\":%lu,\"avg_cyc\":%lu,\"max_cyc\":%lu,\"std_cyc_x100\":%lu,\"ovh_cyc\":%lu,"
+				"\"min_us\":%lu,\"med_us\":%lu,\"avg_us\":%lu,\"max_us\":%lu,\"std_us_x100\":%lu}",
 				sAlgo, sMode, sDir,
-				(unsigned long)sz, (unsigned long)iters, (unsigned long)st.min_cyc,
-				(unsigned long)st.avg_cyc, (unsigned long)st.max_cyc, (unsigned long)st.ovh_cyc,
-				(unsigned long)st.min_us, (unsigned long)st.avg_us, (unsigned long)st.max_us);
+				(unsigned long)sz, (unsigned long)iters,
+				(unsigned long)st.min_cyc, (unsigned long)st.med_cyc, (unsigned long)st.avg_cyc,
+				(unsigned long)st.max_cyc, (unsigned long)st.std_cyc_x100, (unsigned long)st.ovh_cyc,
+				(unsigned long)st.min_us, (unsigned long)st.med_us, (unsigned long)st.avg_us,
+				(unsigned long)st.max_us, (unsigned long)st.std_us_x100);
 		return;
 	}
 

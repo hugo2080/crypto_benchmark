@@ -32,15 +32,23 @@ typedef enum {
 	BENCH_DIR_DEC
 } bench_dir_t;
 
-/** @brief Aggregated timing statistics in 96 MHz DWT cycles (overhead-compensated) and 1 MHz TIM2 us. */
+/**
+ * @brief Aggregated timing statistics in 96 MHz DWT cycles (overhead-compensated) and 1 MHz TIM2 us.
+ * @note  Standard deviation fields are scaled by 100 (e.g. 173 == 1.73 units) to preserve fractional
+ *        jitter precision without enabling floating-point printf support under newlib-nano.
+ */
 typedef struct {
 	uint32_t min_cyc;
+	uint32_t med_cyc;
 	uint32_t avg_cyc;
 	uint32_t max_cyc;
+	uint32_t std_cyc_x100;
 	uint32_t ovh_cyc;
 	uint32_t min_us;
+	uint32_t med_us;
 	uint32_t avg_us;
 	uint32_t max_us;
+	uint32_t std_us_x100;
 } bench_stats_t;
 
 /**
@@ -54,7 +62,7 @@ typedef struct {
  * @param  sz       Payload size in bytes (0..65536).
  * @param  iters    Number of measured iterations (1..BENCH_MAX_SAMPLES).
  * @param  warmup   Unmeasured warmup iterations executed before timing stats start.
- * @param  stats    Output timing summary (min/avg/max/ovh cycles and microseconds).
+ * @param  stats    Output timing summary (min/med/avg/max/std_x100/ovh in cycles and microseconds).
  * @return 0 on success, negative error code on invalid args or wolfCrypt failure.
  */
 int crypto_bench_run(bench_algo_t algo, bench_mode_t mode, bench_dir_t dir, uint8_t *ptBuf,
