@@ -8,19 +8,23 @@
 #include "uart_proto.h"
 
 #include <ctype.h>
+#include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
 #include "bench_timer.h"
+#include "crc.h"
 #include "crypto_bench.h"
 #include "crypto_tests.h"
 #include "usart.h"
 #include "user_settings.h"
 
-#define RX_DMA_SZ   128U
-#define RX_RING_SZ  256U
-#define CMD_LINE_SZ 160U
+#define RX_DMA_SZ     128U
+#define RX_RING_SZ    256U
+#define CMD_LINE_SZ   160U
+#define TX_JSON_SZ    320U
+#define CRC32_HEX_LEN 8U
 
 /* DMA fills dmaRxBuf until IDLE/TC; ISR pushes bytes into rxRing for main-loop line assembly. */
 static uint8_t dmaRxBuf[RX_DMA_SZ];
@@ -77,9 +81,81 @@ static int ring_pop(uint8_t *byteOut) {
 	return 1;
 }
 
-/* Responses prefixed with '@' are machine-parsed JSON frames; plain lines stay human-readable logs. */
+/* Format a JSON payload first so its exact bytes can be protected with an IEEE CRC-32 suffix.
+ * Frames prefixed with '@' are machine-parsed ("@<JSON>|<CRC32_HEX8>\n"); other printf lines stay raw logs. */
+static void send_json_frame(const char *fmt, ...) {
+	char jsonBuf[TX_JSON_SZ];
+	va_list ap;
+	va_start(ap, fmt);
+	int n = vsnprintf(jsonBuf, sizeof(jsonBuf), fmt, ap);
+	va_end(ap);
+
+	if(n < 0 || (size_t)n >= sizeof(jsonBuf)) {
+		static const char overflowJson[] = "{\"cmd\":\"proto\",\"status\":\"err\",\"code\":-98,\"msg\":\"tx_overflow\"}";
+		uint32_t overflowCrc = crc32_ieee_hw((const uint8_t *)overflowJson, sizeof(overflowJson) - 1U);
+		printf("@%s|%08lX\n", overflowJson, (unsigned long)overflowCrc);
+		return;
+	}
+
+	uint32_t crc = crc32_ieee_hw((const uint8_t *)jsonBuf, (size_t)n);
+	printf("@%s|%08lX\n", jsonBuf, (unsigned long)crc);
+}
+
 static void send_err(const char *cmd, int code, const char *msg) {
-	printf("@{\"cmd\":\"%s\",\"status\":\"err\",\"code\":%d,\"msg\":\"%s\"}\n", cmd, code, msg);
+	send_json_frame("{\"cmd\":\"%s\",\"status\":\"err\",\"code\":%d,\"msg\":\"%s\"}", cmd, code, msg);
+}
+
+/* Parse a fixed-width hexadecimal field strictly (rejects signs, prefixes, and trailing chars). */
+static int parse_hex_u32_exact(const char *s, size_t expectedLen, uint32_t *out) {
+	if(s == NULL || out == NULL) {
+		return -1;
+	}
+	for(size_t i = 0U; i < expectedLen; ++i) {
+		if(s[i] == '\0' || !isxdigit((unsigned char)s[i])) {
+			return -1;
+		}
+	}
+	if(s[expectedLen] != '\0') {
+		return -1;
+	}
+	char *end = NULL;
+	unsigned long v = strtoul(s, &end, 16);
+	if(end != (s + expectedLen)) {
+		return -1;
+	}
+	*out = (uint32_t)v;
+	return 0;
+}
+
+/* Verify trailing "|<CRC32_HEX8>" over the preceding command bytes and terminate payload at '|'. */
+static int verify_and_strip_crc(char *line, int *errCode, const char **errMsg) {
+	char *sep = strrchr(line, '|');
+	if(sep == NULL) {
+		*errCode = -11;
+		*errMsg = "missing_crc";
+		return -1;
+	}
+	if(sep == line) {
+		*errCode = -14;
+		*errMsg = "empty_cmd";
+		return -1;
+	}
+
+	uint32_t rxCrc = 0U;
+	if(parse_hex_u32_exact(sep + 1, CRC32_HEX_LEN, &rxCrc) != 0) {
+		*errCode = -12;
+		*errMsg = "bad_crc_fmt";
+		return -1;
+	}
+
+	*sep = '\0';
+	uint32_t calcCrc = crc32_ieee_hw((const uint8_t *)line, (size_t)(sep - line));
+	if(calcCrc != rxCrc) {
+		*errCode = -13;
+		*errMsg = "bad_crc";
+		return -1;
+	}
+	return 0;
 }
 
 /* Strict unsigned decimal parser (rejects empty strings, signs, and trailing characters). */
@@ -108,9 +184,10 @@ static void handle_command(char *line, uint8_t *ptBuf, uint8_t *workBuf, size_t 
 	}
 
 	if(strcmp(tok, "PING") == 0) {
-		printf("@{\"cmd\":\"ping\",\"status\":\"ok\",\"mcu\":\"STM32U385\","
+		send_json_frame(
+				"{\"cmd\":\"ping\",\"status\":\"ok\",\"mcu\":\"STM32U385\","
 				"\"sysclk_hz\":%lu,\"tim2_hz\":1000000,\"buf_cap\":%lu,"
-				"\"dwt_ovh\":%lu,\"max_iters\":%u,\"ramfunc\":%d,\"tables_in_ram\":%d}\n",
+				"\"dwt_ovh\":%lu,\"max_iters\":%u,\"ramfunc\":%d,\"tables_in_ram\":%d,\"proto_crc\":1}",
 				(unsigned long)HAL_RCC_GetSysClockFreq(), (unsigned long)bufCap,
 				(unsigned long)bench_timer_get_dwt_overhead(), (unsigned)BENCH_MAX_SAMPLES,
 				(int)BENCH_USE_RAMFUNC, (int)BENCH_AES_TABLES_IN_RAM);
@@ -130,11 +207,14 @@ static void handle_command(char *line, uint8_t *ptBuf, uint8_t *workBuf, size_t 
 		} else if(strcmp(scope, "EDGE") == 0) {
 			scopeOut = "edge";
 			r = crypto_tests_run_aes_gcm_edge(ptBuf, workBuf, bufCap);
+		} else if(strcmp(scope, "CRC") == 0) {
+			scopeOut = "crc";
+			r = crypto_tests_run_crc32();
 		} else {
 			send_err("test", -1, "bad_scope");
 			return;
 		}
-		printf("@{\"cmd\":\"test\",\"scope\":\"%s\",\"status\":\"%s\"}\n", scopeOut,
+		send_json_frame("{\"cmd\":\"test\",\"scope\":\"%s\",\"status\":\"%s\"}", scopeOut,
 				(r == 0) ? "pass" : "fail");
 		return;
 	}
@@ -204,10 +284,12 @@ static void handle_command(char *line, uint8_t *ptBuf, uint8_t *workBuf, size_t 
 			return;
 		}
 
-		printf("@{\"cmd\":\"bench\",\"status\":\"ok\",\"algo\":\"%s\",\"mode\":\"%s\","
+		send_json_frame(
+				"{\"cmd\":\"bench\",\"status\":\"ok\",\"algo\":\"%s\",\"mode\":\"%s\","
 				"\"dir\":\"%s\",\"size\":%lu,\"iters\":%lu,"
 				"\"min_cyc\":%lu,\"avg_cyc\":%lu,\"max_cyc\":%lu,\"ovh_cyc\":%lu,"
-				"\"min_us\":%lu,\"avg_us\":%lu,\"max_us\":%lu}\n", sAlgo, sMode, sDir,
+				"\"min_us\":%lu,\"avg_us\":%lu,\"max_us\":%lu}",
+				sAlgo, sMode, sDir,
 				(unsigned long)sz, (unsigned long)iters, (unsigned long)st.min_cyc,
 				(unsigned long)st.avg_cyc, (unsigned long)st.max_cyc, (unsigned long)st.ovh_cyc,
 				(unsigned long)st.min_us, (unsigned long)st.avg_us, (unsigned long)st.max_us);
@@ -241,7 +323,13 @@ void uart_proto_poll(uint8_t *ptBuf, uint8_t *workBuf, size_t bufCap) {
 			} else if(cmdIdx > 0U) {
 				cmdLine[cmdIdx] = '\0';
 				cmdIdx = 0U;
-				handle_command(cmdLine, ptBuf, workBuf, bufCap);
+				int errCode = 0;
+				const char *errMsg = NULL;
+				if(verify_and_strip_crc(cmdLine, &errCode, &errMsg) != 0) {
+					send_err("proto", errCode, errMsg);
+				} else {
+					handle_command(cmdLine, ptBuf, workBuf, bufCap);
+				}
 			}
 			continue;
 		}

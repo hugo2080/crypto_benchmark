@@ -29,7 +29,8 @@ extern "C" {
 #include "main.h"
 
 /* USER CODE BEGIN Includes */
-
+#include <stddef.h>
+#include <stdint.h>
 /* USER CODE END Includes */
 
 extern CRC_HandleTypeDef hcrc;
@@ -41,7 +42,14 @@ extern CRC_HandleTypeDef hcrc;
 void MX_CRC_Init(void);
 
 /* USER CODE BEGIN Prototypes */
-
+/**
+ * @brief  Compute IEEE 802.3 CRC-32 (matching zlib.crc32) using STM32 HW CRC unit.
+ * @note   Requires MX_CRC_Init() configuration: byte input/output bit reversal and BYTES format.
+ * @param  data  Pointer to input bytes (may be unaligned; NULL allowed only when len == 0).
+ * @param  len   Number of input bytes.
+ * @return 32-bit CRC checksum after final XOROUT (0x00000000 for empty input).
+ */
+uint32_t crc32_ieee_hw(const uint8_t *data, size_t len);
 /* USER CODE END Prototypes */
 
 #ifdef __cplusplus

@@ -86,6 +86,14 @@ void HAL_CRC_MspDeInit(CRC_HandleTypeDef* crcHandle)
 }
 
 /* USER CODE BEGIN 1 */
+uint32_t crc32_ieee_hw(const uint8_t *data, size_t len) {
+	if(data == NULL || len == 0U) {
+		return 0U;
+	}
 
+	/* HAL resets DR to INIT (0xFFFFFFFF) and feeds raw bytes MSB-first with HW byte bit-reversal;
+	 * STM32 CRC has no XOROUT register, so invert bits manually for IEEE 802.3 / zlib.crc32 parity. */
+	return HAL_CRC_Calculate(&hcrc, (const uint32_t *)(const void *)data, (uint32_t)len) ^ 0xFFFFFFFFU;
+}
 /* USER CODE END 1 */
 

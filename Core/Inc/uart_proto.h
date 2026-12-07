@@ -17,8 +17,9 @@
 void uart_proto_init(void);
 
 /**
- * @brief  Drain received UART bytes, assemble command lines, and dispatch handlers.
+ * @brief  Drain received UART bytes, verify CRC-32 command frames, and dispatch handlers.
  * @note   Must be called repeatedly from the main loop; crypto work executes in thread context.
+ *         Protocol framing: host sends "<CMD>|<CRC32_HEX8>\n", MCU replies "@<JSON>|<CRC32_HEX8>\n".
  * @param  ptBuf    4-byte aligned shared input/output buffer passed to tests and benchmarks.
  * @param  workBuf  4-byte aligned shared scratch buffer passed to tests and benchmarks.
  * @param  bufCap   Capacity in bytes of each caller-provided buffer.

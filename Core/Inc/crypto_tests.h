@@ -28,7 +28,13 @@ int crypto_tests_run_aes_gcm_kat(void);
 int crypto_tests_run_aes_gcm_edge(uint8_t *ptBuf, uint8_t *workBuf, size_t bufCap);
 
 /**
- * @brief  Run full cryptographic verification suite (NIST KAT + edge/HW tests).
+ * @brief  Run IEEE 802.3 hardware CRC-32 self-tests across all modulo-4 byte lengths.
+ * @return 0 if every vector matches zlib.crc32 reference values, -1 on any failure.
+ */
+int crypto_tests_run_crc32(void);
+
+/**
+ * @brief  Run full verification suite (NIST KAT + edge/HW tests + HW CRC-32).
  * @param  ptBuf    4-byte aligned plaintext scratch buffer (>= 65537 bytes).
  * @param  workBuf  4-byte aligned ciphertext/output scratch buffer (>= 65537 bytes).
  * @param  bufCap   Capacity in bytes of each caller-provided buffer.

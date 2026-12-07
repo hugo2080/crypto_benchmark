@@ -14,6 +14,7 @@
 #include <wolfssl/wolfcrypt/error-crypt.h>
 
 #include "bench_timer.h"
+#include "crc.h"
 #include "hw_crypto_cb.h"
 
 #define CRYPTO_TEST_LARGE_SZ 65537U
@@ -334,8 +335,48 @@ int crypto_tests_run_aes_gcm_edge(uint8_t *ptBuf, uint8_t *workBuf, size_t bufCa
 	return fail;
 }
 
+int crypto_tests_run_crc32(void) {
+	typedef struct {
+		const char *name;
+		const uint8_t *data;
+		size_t len;
+		uint32_t expected;
+	} crc32_vec_t;
+
+	static const uint8_t vEmpty[] = { 0 };
+	static const uint8_t v1[] = { 'A' };
+	static const uint8_t v2[] = { 'A', 'B' };
+	static const uint8_t v3[] = { 'A', 'B', 'C' };
+	/* Prefix byte ensures CRC computation is also verified on an odd-aligned pointer. */
+	static const uint8_t vStd[] = { 0xFFU, '1', '2', '3', '4', '5', '6', '7', '8', '9' };
+
+	const crc32_vec_t vecs[] = {
+		{ "CRC32 empty (0B)",     vEmpty,   0U, 0x00000000U },
+		{ "CRC32 tail-1 (1B)",    v1,       1U, 0xD3D99E8BU },
+		{ "CRC32 tail-2 (2B)",    v2,       2U, 0x30694C07U },
+		{ "CRC32 tail-3 (3B)",    v3,       3U, 0xA3830348U },
+		{ "CRC32 123456789 (9B)", vStd + 1, 9U, 0xCBF43926U },
+	};
+
+	int fail = 0;
+	printf("\n=== HW CRC-32 (IEEE 802.3) self-tests ===\n");
+	for(size_t i = 0U; i < sizeof(vecs) / sizeof(vecs[0]); ++i) {
+		uint32_t got = crc32_ieee_hw(vecs[i].data, vecs[i].len);
+		if(got == vecs[i].expected) {
+			printf("[PASS] %s -> 0x%08lX\n", vecs[i].name, (unsigned long)got);
+		} else {
+			printf("[FAIL] %s: got=0x%08lX exp=0x%08lX\n", vecs[i].name, (unsigned long)got,
+					(unsigned long)vecs[i].expected);
+			fail = -1;
+		}
+	}
+	printf("=== CRC32 RESULT: %s ===\n", (fail == 0) ? "ALL PASSED" : "FAILED");
+	return fail;
+}
+
 int crypto_tests_run_all(uint8_t *ptBuf, uint8_t *workBuf, size_t bufCap) {
 	int rKat = crypto_tests_run_aes_gcm_kat();
 	int rEdge = crypto_tests_run_aes_gcm_edge(ptBuf, workBuf, bufCap);
-	return (rKat == 0 && rEdge == 0) ? 0 : -1;
+	int rCrc = crypto_tests_run_crc32();
+	return (rKat == 0 && rEdge == 0 && rCrc == 0) ? 0 : -1;
 }
