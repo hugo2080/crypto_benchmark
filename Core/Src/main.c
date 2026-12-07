@@ -34,6 +34,7 @@
 #include "hw_crypto_cb.h"
 #include <wolfssl/wolfcrypt/settings.h>
 #include <wolfssl/wolfcrypt/wc_port.h>
+#include "uart_proto.h"
 /* USER CODE END Includes */
 
 /* Private typedef -----------------------------------------------------------*/
@@ -54,8 +55,8 @@
 /* Private variables ---------------------------------------------------------*/
 
 /* USER CODE BEGIN PV */
-static __attribute__((aligned(4))) uint8_t bench_pt[65540];   /* shared input buffer for tests & benchmark */
-static __attribute__((aligned(4))) uint8_t bench_work[65540]; /* shared ciphertext/output buffer */
+static __attribute__((aligned(4)))    uint8_t bench_pt[65540]; /* shared input buffer for tests & benchmark */
+static __attribute__((aligned(4)))    uint8_t bench_work[65540]; /* shared ciphertext/output buffer */
 /* USER CODE END PV */
 
 /* Private function prototypes -----------------------------------------------*/
@@ -119,13 +120,13 @@ int main(void) {
 		Error_Handler();
 	}
 
-	(void)crypto_tests_run_all(bench_pt, bench_work, sizeof(bench_pt));
+	uart_proto_init();
 	/* USER CODE END 2 */
 
 	/* Infinite loop */
 	/* USER CODE BEGIN WHILE */
 	while(1) {
-
+		uart_proto_poll(bench_pt, bench_work, sizeof(bench_pt));
 	}
 	/* USER CODE END WHILE */
 
@@ -139,8 +140,8 @@ int main(void) {
  * @retval None
  */
 void SystemClock_Config(void) {
-	RCC_OscInitTypeDef RCC_OscInitStruct = { 0 };
-	RCC_ClkInitTypeDef RCC_ClkInitStruct = { 0 };
+	RCC_OscInitTypeDef RCC_OscInitStruct = {0};
+	RCC_ClkInitTypeDef RCC_ClkInitStruct = {0};
 
 	/** Configure the System Power Supply
 	 */

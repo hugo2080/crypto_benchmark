@@ -116,4 +116,15 @@
 #define WOLFSSL_NO_SHAKE128
 #define WOLFSSL_NO_SHAKE256
 
+/* ------------------------------------------------------------------------- */
+/* Benchmark requirements */
+/* ------------------------------------------------------------------------- */
+/* Set to 1 to copy wolfCrypt const tables (AES Te/Td/rcon/Td4) into SRAM (.data*) at boot. */
+#define BENCH_AES_TABLES_IN_RAM 1
+
+#if BENCH_AES_TABLES_IN_RAM
+/* Use a dedicated .data.* section (not .RamFunc) so const lookup tables do not conflict with code flags. */
+#define FLASH_QUALIFIER __attribute__((section(".data.wolf_tbl"), aligned(32)))
+#endif
+
 #endif /* INC_USER_SETTINGS_H_ */

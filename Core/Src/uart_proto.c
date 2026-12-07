@@ -1,0 +1,255 @@
+/*
+ * uart_proto.c
+ *
+ *  Created on: 7 gru 2026
+ *      Author: hugo2080
+ */
+
+#include "uart_proto.h"
+
+#include <ctype.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "bench_timer.h"
+#include "crypto_bench.h"
+#include "crypto_tests.h"
+#include "usart.h"
+#include "user_settings.h"
+
+#define RX_DMA_SZ   128U
+#define RX_RING_SZ  256U
+#define CMD_LINE_SZ 160U
+
+/* DMA fills dmaRxBuf until IDLE/TC; ISR pushes bytes into rxRing for main-loop line assembly. */
+static uint8_t dmaRxBuf[RX_DMA_SZ];
+static uint8_t rxRing[RX_RING_SZ];
+static volatile uint16_t rxHead = 0U;
+static volatile uint16_t rxTail = 0U;
+
+static char cmdLine[CMD_LINE_SZ];
+static uint16_t cmdIdx = 0U;
+static uint8_t cmdOverflow = 0U;
+
+static void start_uart_dma_rx(void) {
+	if(HAL_UARTEx_ReceiveToIdle_DMA(&huart1, dmaRxBuf, sizeof(dmaRxBuf)) == HAL_OK) {
+		/* Disable Half-Transfer IRQ because DMA_NORMAL remains active until IDLE or TC. */
+		__HAL_DMA_DISABLE_IT(huart1.hdmarx, DMA_IT_HT);
+	}
+}
+
+void HAL_UARTEx_RxEventCallback(UART_HandleTypeDef *huart, uint16_t Size) {
+	if(huart->Instance != USART1 || huart->RxEventType == HAL_UART_RXEVENT_HT) {
+		return;
+	}
+
+	/* Single-producer push; drop overflow bytes instead of overwriting unread commands. */
+	for(uint16_t i = 0U; i < Size; ++i) {
+		uint16_t next = (uint16_t)((rxHead + 1U) % RX_RING_SZ);
+		if(next != rxTail) {
+			rxRing[rxHead] = dmaRxBuf[i];
+			rxHead = next;
+		}
+	}
+
+	/* Re-arm immediately; HAL already aborted DMA and restored RxState=READY on IDLE/TC. */
+	start_uart_dma_rx();
+}
+
+void HAL_UART_ErrorCallback(UART_HandleTypeDef *huart) {
+	if(huart->Instance == USART1) {
+		/* Clear framing/noise/overrun errors and restart DMA so line glitches do not stall RX. */
+		__HAL_UART_CLEAR_OREFLAG(huart);
+		__HAL_UART_CLEAR_FLAG(huart, UART_CLEAR_FEF | UART_CLEAR_NEF);
+		(void)HAL_UART_AbortReceive(huart);
+		start_uart_dma_rx();
+	}
+}
+
+/* Single-consumer pop paired with ISR producer; rxTail is mutated only from the main loop. */
+static int ring_pop(uint8_t *byteOut) {
+	if(rxTail == rxHead) {
+		return 0;
+	}
+	*byteOut = rxRing[rxTail];
+	rxTail = (uint16_t)((rxTail + 1U) % RX_RING_SZ);
+	return 1;
+}
+
+/* Responses prefixed with '@' are machine-parsed JSON frames; plain lines stay human-readable logs. */
+static void send_err(const char *cmd, int code, const char *msg) {
+	printf("@{\"cmd\":\"%s\",\"status\":\"err\",\"code\":%d,\"msg\":\"%s\"}\n", cmd, code, msg);
+}
+
+/* Strict unsigned decimal parser (rejects empty strings, signs, and trailing characters). */
+static int parse_u32(const char *s, uint32_t *out) {
+	if(s == NULL || *s == '\0') {
+		return -1;
+	}
+	for(const char *p = s; *p != '\0'; ++p) {
+		if(!isdigit((unsigned char )*p)) {
+			return -1;
+		}
+	}
+	char *end = NULL;
+	unsigned long v = strtoul(s, &end, 10);
+	if(end == s || *end != '\0') {
+		return -1;
+	}
+	*out = (uint32_t)v;
+	return 0;
+}
+
+static void handle_command(char *line, uint8_t *ptBuf, uint8_t *workBuf, size_t bufCap) {
+	char *tok = strtok(line, " \t");
+	if(tok == NULL) {
+		return;
+	}
+
+	if(strcmp(tok, "PING") == 0) {
+		printf("@{\"cmd\":\"ping\",\"status\":\"ok\",\"mcu\":\"STM32U385\","
+				"\"sysclk_hz\":%lu,\"tim2_hz\":1000000,\"buf_cap\":%lu,"
+				"\"dwt_ovh\":%lu,\"max_iters\":%u,\"ramfunc\":%d,\"tables_in_ram\":%d}\n",
+				(unsigned long)HAL_RCC_GetSysClockFreq(), (unsigned long)bufCap,
+				(unsigned long)bench_timer_get_dwt_overhead(), (unsigned)BENCH_MAX_SAMPLES,
+				(int)BENCH_USE_RAMFUNC, (int)BENCH_AES_TABLES_IN_RAM);
+		return;
+	}
+
+	if(strcmp(tok, "TEST") == 0) {
+		const char *scope = strtok(NULL, " \t");
+		int r = -1;
+		const char *scopeOut = "all";
+
+		if(scope == NULL || strcmp(scope, "ALL") == 0) {
+			r = crypto_tests_run_all(ptBuf, workBuf, bufCap);
+		} else if(strcmp(scope, "KAT") == 0) {
+			scopeOut = "kat";
+			r = crypto_tests_run_aes_gcm_kat();
+		} else if(strcmp(scope, "EDGE") == 0) {
+			scopeOut = "edge";
+			r = crypto_tests_run_aes_gcm_edge(ptBuf, workBuf, bufCap);
+		} else {
+			send_err("test", -1, "bad_scope");
+			return;
+		}
+		printf("@{\"cmd\":\"test\",\"scope\":\"%s\",\"status\":\"%s\"}\n", scopeOut,
+				(r == 0) ? "pass" : "fail");
+		return;
+	}
+
+	if(strcmp(tok, "BENCH") == 0) {
+		/* Expected syntax: BENCH <ALGO> <MODE> <DIR> <SIZE> <ITERS> [WARMUP=2]. */
+		const char *sAlgo = strtok(NULL, " \t");
+		const char *sMode = strtok(NULL, " \t");
+		const char *sDir = strtok(NULL, " \t");
+		const char *sSize = strtok(NULL, " \t");
+		const char *sIters = strtok(NULL, " \t");
+		const char *sWarmup = strtok(NULL, " \t");
+
+		if(sAlgo == NULL || sMode == NULL || sDir == NULL || sSize == NULL || sIters == NULL) {
+			send_err("bench", -1, "missing_args");
+			return;
+		}
+
+		bench_algo_t algo;
+		if(strcmp(sAlgo, "AES128_GCM") == 0)
+			algo = BENCH_ALGO_AES128_GCM;
+		else if(strcmp(sAlgo, "AES256_GCM") == 0)
+			algo = BENCH_ALGO_AES256_GCM;
+		else {
+			send_err("bench", -2, "bad_algo");
+			return;
+		}
+
+		bench_mode_t mode;
+		if(strcmp(sMode, "SW") == 0)
+			mode = BENCH_MODE_SW;
+		else if(strcmp(sMode, "HW") == 0)
+			mode = BENCH_MODE_HW;
+		else {
+			send_err("bench", -3, "bad_mode");
+			return;
+		}
+
+		bench_dir_t dir;
+		if(strcmp(sDir, "ENC") == 0)
+			dir = BENCH_DIR_ENC;
+		else if(strcmp(sDir, "DEC") == 0)
+			dir = BENCH_DIR_DEC;
+		else {
+			send_err("bench", -4, "bad_dir");
+			return;
+		}
+
+		uint32_t sz = 0U, iters = 0U, warmup = 2U;
+		if(parse_u32(sSize, &sz) != 0 || parse_u32(sIters, &iters) != 0) {
+			send_err("bench", -5, "bad_number");
+			return;
+		}
+		if(sWarmup != NULL && parse_u32(sWarmup, &warmup) != 0) {
+			send_err("bench", -5, "bad_warmup");
+			return;
+		}
+		if(iters == 0U || iters > BENCH_MAX_SAMPLES) {
+			send_err("bench", -5, "bad_iters");
+			return;
+		}
+
+		bench_stats_t st;
+		int r = crypto_bench_run(algo, mode, dir, ptBuf, workBuf, bufCap, sz, iters, warmup, &st);
+		if(r != 0) {
+			send_err("bench", r, "bench_failed");
+			return;
+		}
+
+		printf("@{\"cmd\":\"bench\",\"status\":\"ok\",\"algo\":\"%s\",\"mode\":\"%s\","
+				"\"dir\":\"%s\",\"size\":%lu,\"iters\":%lu,"
+				"\"min_cyc\":%lu,\"avg_cyc\":%lu,\"max_cyc\":%lu,\"ovh_cyc\":%lu,"
+				"\"min_us\":%lu,\"avg_us\":%lu,\"max_us\":%lu}\n", sAlgo, sMode, sDir,
+				(unsigned long)sz, (unsigned long)iters, (unsigned long)st.min_cyc,
+				(unsigned long)st.avg_cyc, (unsigned long)st.max_cyc, (unsigned long)st.ovh_cyc,
+				(unsigned long)st.min_us, (unsigned long)st.avg_us, (unsigned long)st.max_us);
+		return;
+	}
+
+	send_err("unknown", -99, "unknown_cmd");
+}
+
+void uart_proto_init(void) {
+	rxHead = 0U;
+	rxTail = 0U;
+	cmdIdx = 0U;
+	cmdOverflow = 0U;
+	start_uart_dma_rx();
+}
+
+void uart_proto_poll(uint8_t *ptBuf, uint8_t *workBuf, size_t bufCap) {
+	uint8_t ch = 0U;
+	while(ring_pop(&ch) != 0) {
+		/* Ignore CR so both LF and CRLF terminals work identically. */
+		if(ch == '\r') {
+			continue;
+		}
+		if(ch == '\n') {
+			/* On overflow, drain until EOL and report one framing error before accepting the next line. */
+			if(cmdOverflow != 0U) {
+				cmdOverflow = 0U;
+				cmdIdx = 0U;
+				send_err("unknown", -10, "line_too_long");
+			} else if(cmdIdx > 0U) {
+				cmdLine[cmdIdx] = '\0';
+				cmdIdx = 0U;
+				handle_command(cmdLine, ptBuf, workBuf, bufCap);
+			}
+			continue;
+		}
+
+		if(cmdIdx < (CMD_LINE_SZ - 1U)) {
+			cmdLine[cmdIdx++] = (char)ch;
+		} else {
+			cmdOverflow = 1U;
+		}
+	}
+}

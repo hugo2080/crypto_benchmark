@@ -8,7 +8,7 @@
 #include "hw_crypto_cb.h"
 #include <wolfssl/wolfcrypt/aes.h>
 #ifdef NO_INLINE
-    #include <wolfssl/wolfcrypt/misc.h>
+#include <wolfssl/wolfcrypt/misc.h>
 #else
 #define WOLFSSL_MISC_INCLUDED
 #include <wolfcrypt/src/misc.c>
@@ -16,10 +16,12 @@
 #include <wolfssl/wolfcrypt/error-crypt.h>
 #include <stdint.h>
 #include "aes.h" /* CubeMX HAL AES handle (CRYP_HandleTypeDef) */
+#include "bench_timer.h"
 
 #define STM32_AES_TIMEOUT 1000U
 
-int stm32_hw_crypto_cb(int devId, wc_CryptoInfo *info, void *ctx) {
+/* Place callback dispatch and inlined misc.c helpers in SRAM when BENCH_USE_RAMFUNC=1. */
+BENCH_RAMFUNC int stm32_hw_crypto_cb(int devId, wc_CryptoInfo *info, void *ctx) {
 	(void)devId;
 
 	/* Only handle AES-GCM; return CRYPTOCB_UNAVAILABLE so wolfSSL falls back to SW for anything else. */
@@ -91,7 +93,7 @@ int stm32_hw_crypto_cb(int devId, wc_CryptoInfo *info, void *ctx) {
 
 	/* Configure AAD (Header): NULL when empty, direct pointer if 4B-aligned/multiple, else 64B zero-padded copy. */
 	CRYP_HandleTypeDef *hcryp = (CRYP_HandleTypeDef*)ctx;
-	uint32_t aadBuf[16] = { 0 };
+	uint32_t aadBuf[16] = {0};
 	if(authInSz == 0U) {
 		hcryp->Init.Header = NULL;
 		hcryp->Init.HeaderSize = 0U;
@@ -113,11 +115,11 @@ int stm32_hw_crypto_cb(int devId, wc_CryptoInfo *info, void *ctx) {
 	 * STM32 AES KEYRx/IVRx registers ignore DATATYPE byte-swapping and expect big-endian words.
 	 * Use aes->devKey (raw key saved when devId != INVALID_DEVID), not aes->key (SW round schedule).
 	 */
-	uint32_t keyWords[8] = { 0 };
+	uint32_t keyWords[8] = {0};
 	ByteReverseWords((word32*)keyWords, aes->devKey, (word32)aes->keylen);
 
 	/* GCM hardware expects ICB = IV(12B) || 0x00000002 (counter=1 is reserved for tag encryption). */
-	uint32_t ivWords[4] = { 0 };
+	uint32_t ivWords[4] = {0};
 	XMEMCPY(ivWords, iv, ivSz);
 	((uint8_t*)ivWords)[15] = 2;
 	ByteReverseWords((word32*)ivWords, (const word32*)ivWords, WC_AES_BLOCK_SIZE);
@@ -144,8 +146,8 @@ int stm32_hw_crypto_cb(int devId, wc_CryptoInfo *info, void *ctx) {
 
 	int ret = 0;
 	HAL_StatusTypeDef status = HAL_OK;
-	uint32_t tag[4] = { 0 };
-	uint8_t tagExpected[WC_AES_BLOCK_SIZE] = { 0 };
+	uint32_t tag[4] = {0};
+	uint8_t tagExpected[WC_AES_BLOCK_SIZE] = {0};
 
 	/* Save expected tag before decrypting in case caller overlaps out and authTag buffers. */
 	if(enc == 0)
@@ -185,7 +187,7 @@ int stm32_hw_crypto_cb(int devId, wc_CryptoInfo *info, void *ctx) {
 
 		/* 2. Partial tail (<16B): HAL reads/writes uint32_t* words, so zero-padded staging prevents OOB access. */
 		if(status == HAL_OK && partial != 0U) {
-			uint32_t partialBlock[4] = { 0 };
+			uint32_t partialBlock[4] = {0};
 			XMEMCPY(partialBlock, in + blocksLen, partial);
 
 			if(enc != 0) {
