@@ -17,10 +17,11 @@
 /** @brief Symmetric AEAD algorithm selected for benchmarking. */
 typedef enum {
 	BENCH_ALGO_AES128_GCM = 0,
-	BENCH_ALGO_AES256_GCM
+	BENCH_ALGO_AES256_GCM,
+	BENCH_ALGO_CHACHA20_POLY1305
 } bench_algo_t;
 
-/** @brief Execution backend: pure-C software or STM32 AES hardware via CryptoCB. */
+/** @brief Execution backend: pure-C software or STM32 AES hardware via CryptoCB (AES-GCM only). */
 typedef enum {
 	BENCH_MODE_SW = 0,
 	BENCH_MODE_HW
@@ -52,9 +53,9 @@ typedef struct {
 } bench_stats_t;
 
 /**
- * @brief  Benchmark AES-GCM encryption or decryption across repeated isolated iterations.
- * @param  algo     Target AEAD algorithm (AES-128-GCM or AES-256-GCM).
- * @param  mode     SW (INVALID_DEVID) or HW (STM32_HW_DEVID).
+ * @brief  Benchmark AEAD encryption or decryption across repeated isolated iterations.
+ * @param  algo     Target AEAD algorithm (AES-128-GCM, AES-256-GCM, or ChaCha20-Poly1305).
+ * @param  mode     SW (INVALID_DEVID) or HW (STM32_HW_DEVID, AES-GCM only).
  * @param  dir      Encryption or authenticated decryption.
  * @param  ptBuf    4-byte aligned buffer holding plaintext (or receiving decrypted output).
  * @param  workBuf  4-byte aligned scratch buffer holding ciphertext during ENC/DEC.

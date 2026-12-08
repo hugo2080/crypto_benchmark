@@ -203,10 +203,19 @@ static void handle_command(char *line, uint8_t *ptBuf, uint8_t *workBuf, size_t 
 			r = crypto_tests_run_all(ptBuf, workBuf, bufCap);
 		} else if(strcmp(scope, "KAT") == 0) {
 			scopeOut = "kat";
-			r = crypto_tests_run_aes_gcm_kat();
+			int rAes = crypto_tests_run_aes_gcm_kat();
+			int rCha = crypto_tests_run_chacha20_kat();
+			r = (rAes == 0 && rCha == 0) ? 0 : -1;
 		} else if(strcmp(scope, "EDGE") == 0) {
 			scopeOut = "edge";
-			r = crypto_tests_run_aes_gcm_edge(ptBuf, workBuf, bufCap);
+			int rAes = crypto_tests_run_aes_gcm_edge(ptBuf, workBuf, bufCap);
+			int rCha = crypto_tests_run_chacha20_edge(ptBuf, workBuf, bufCap);
+			r = (rAes == 0 && rCha == 0) ? 0 : -1;
+		} else if(strcmp(scope, "CHACHA") == 0) {
+			scopeOut = "chacha";
+			int rKat = crypto_tests_run_chacha20_kat();
+			int rEdge = crypto_tests_run_chacha20_edge(ptBuf, workBuf, bufCap);
+			r = (rKat == 0 && rEdge == 0) ? 0 : -1;
 		} else if(strcmp(scope, "CRC") == 0) {
 			scopeOut = "crc";
 			r = crypto_tests_run_crc32();
@@ -238,6 +247,8 @@ static void handle_command(char *line, uint8_t *ptBuf, uint8_t *workBuf, size_t 
 			algo = BENCH_ALGO_AES128_GCM;
 		else if(strcmp(sAlgo, "AES256_GCM") == 0)
 			algo = BENCH_ALGO_AES256_GCM;
+		else if(strcmp(sAlgo, "CHACHA20_POLY1305") == 0)
+			algo = BENCH_ALGO_CHACHA20_POLY1305;
 		else {
 			send_err("bench", -2, "bad_algo");
 			return;
@@ -250,6 +261,10 @@ static void handle_command(char *line, uint8_t *ptBuf, uint8_t *workBuf, size_t 
 			mode = BENCH_MODE_HW;
 		else {
 			send_err("bench", -3, "bad_mode");
+			return;
+		}
+		if(algo == BENCH_ALGO_CHACHA20_POLY1305 && mode == BENCH_MODE_HW) {
+			send_err("bench", -3, "hw_unsupported");
 			return;
 		}
 

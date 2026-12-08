@@ -34,7 +34,22 @@ int crypto_tests_run_aes_gcm_edge(uint8_t *ptBuf, uint8_t *workBuf, size_t bufCa
 int crypto_tests_run_crc32(void);
 
 /**
- * @brief  Run full verification suite (NIST KAT + edge/HW tests + HW CRC-32).
+ * @brief  Run RFC 8439 ChaCha20-Poly1305 Known Answer Tests (streaming + one-shot cross-check).
+ * @return 0 if all KAT vectors pass, -1 on any failure.
+ */
+int crypto_tests_run_chacha20_kat(void);
+
+/**
+ * @brief  Run ChaCha20-Poly1305 edge, large-buffer (>=64KB), and negative-auth tests.
+ * @param  ptBuf    4-byte aligned plaintext scratch buffer (>= 65537 bytes).
+ * @param  workBuf  4-byte aligned ciphertext/output scratch buffer (>= 65537 bytes).
+ * @param  bufCap   Capacity in bytes of each caller-provided buffer.
+ * @return 0 if all tests pass, -1 on any failure.
+ */
+int crypto_tests_run_chacha20_edge(uint8_t *ptBuf, uint8_t *workBuf, size_t bufCap);
+
+/**
+ * @brief  Run full verification suite (AES-GCM + ChaCha20-Poly1305 + HW CRC-32).
  * @param  ptBuf    4-byte aligned plaintext scratch buffer (>= 65537 bytes).
  * @param  workBuf  4-byte aligned ciphertext/output scratch buffer (>= 65537 bytes).
  * @param  bufCap   Capacity in bytes of each caller-provided buffer.

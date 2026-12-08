@@ -11,7 +11,9 @@
 #include <string.h>
 #include <wolfssl/wolfcrypt/settings.h>
 #include <wolfssl/wolfcrypt/aes.h>
+#include <wolfssl/wolfcrypt/chacha20_poly1305.h>
 #include <wolfssl/wolfcrypt/error-crypt.h>
+#include <wolfssl/wolfcrypt/memory.h>
 
 #include "bench_timer.h"
 #include "crc.h"
@@ -374,9 +376,270 @@ int crypto_tests_run_crc32(void) {
 	return fail;
 }
 
+static int run_chacha20_once(int enc, const uint8_t *key, const uint8_t *iv, const uint8_t *aad,
+		word32 aadSz, const uint8_t *in, uint8_t *out, word32 sz, uint8_t *tag,
+		uint32_t *cyclesOut) {
+	/* Pass valid dummy pointers when sz == 0 because wc_ChaCha20Poly1305_UpdateData rejects NULL. */
+	uint8_t dummy = 0U;
+	const uint8_t *inPtr = (sz > 0U) ? in : &dummy;
+	uint8_t *outPtr = (sz > 0U) ? out : &dummy;
+
+	ChaChaPoly_Aead aead;
+	uint32_t t0 = bench_timer_DWT_read();
+	int ret = wc_ChaCha20Poly1305_Init(&aead, key, iv,
+			(enc != 0) ? CHACHA20_POLY1305_AEAD_ENCRYPT : CHACHA20_POLY1305_AEAD_DECRYPT);
+	if(ret == 0) {
+		ret = wc_ChaCha20Poly1305_UpdateAad(&aead, aad, aadSz);
+	}
+	if(ret == 0) {
+		ret = wc_ChaCha20Poly1305_UpdateData(&aead, inPtr, outPtr, sz);
+	}
+	if(enc != 0) {
+		if(ret == 0) {
+			ret = wc_ChaCha20Poly1305_Final(&aead, tag);
+		}
+	} else {
+		uint8_t calcTag[CHACHA20_POLY1305_AEAD_AUTHTAG_SIZE] = { 0 };
+		if(ret == 0) {
+			ret = wc_ChaCha20Poly1305_Final(&aead, calcTag);
+		}
+		if(ret == 0) {
+			ret = wc_ChaCha20Poly1305_CheckTag(tag, calcTag);
+		}
+		if(ret != 0 && sz > 0U && out != NULL) {
+			/* Scrub output on auth failure, matching wc_ChaCha20Poly1305_Decrypt semantics. */
+			wc_ForceZero(out, sz);
+		}
+	}
+	uint32_t t1 = bench_timer_DWT_read();
+	if(cyclesOut != NULL) {
+		*cyclesOut = t1 - t0;
+	}
+	wc_ForceZero(&aead, sizeof(aead));
+	return ret;
+}
+
+static int test_chacha_kat_vector(const gcm_kat_vec_t *v) {
+	__attribute__((aligned(4))) uint8_t outBuf[128] = { 0 };
+	__attribute__((aligned(4))) uint8_t decBuf[128] = { 0 };
+	uint8_t tagOut[CHACHA20_POLY1305_AEAD_AUTHTAG_SIZE] = { 0 };
+
+	if(v->sz > sizeof(outBuf)) {
+		printf("[FAIL] ChaCha KAT %s: size %lu > buffer\n", v->name, (unsigned long)v->sz);
+		return -1;
+	}
+
+	int ret = run_chacha20_once(1, v->key, v->iv, v->aad, v->aadSz, v->pt, outBuf, v->sz, tagOut, NULL);
+	if(ret != 0) {
+		printf("[FAIL] ChaCha KAT %s: enc ret=%d\n", v->name, ret);
+		return -1;
+	}
+	if(v->sz > 0U && memcmp(outBuf, v->ct, v->sz) != 0) {
+		printf("[FAIL] ChaCha KAT %s: CT mismatch\n", v->name);
+		return -1;
+	}
+	if(memcmp(tagOut, v->tag, CHACHA20_POLY1305_AEAD_AUTHTAG_SIZE) != 0) {
+		printf("[FAIL] ChaCha KAT %s: TAG mismatch\n", v->name);
+		return -1;
+	}
+
+	ret = run_chacha20_once(0, v->key, v->iv, v->aad, v->aadSz, v->ct, decBuf, v->sz,
+			(uint8_t *)v->tag, NULL);
+	if(ret != 0 || (v->sz > 0U && memcmp(decBuf, v->pt, v->sz) != 0)) {
+		printf("[FAIL] ChaCha KAT %s: dec ret=%d\n", v->name, ret);
+		return -1;
+	}
+	return 0;
+}
+
+int crypto_tests_run_chacha20_kat(void) {
+	static const uint8_t kZeroKey[32] __attribute__((aligned(4))) = { 0 };
+	static const uint8_t kZeroIv[12] __attribute__((aligned(4))) = { 0 };
+	static const uint8_t kPtZero16[16] __attribute__((aligned(4))) = { 0 };
+
+	/* RFC 8439 Section 2.8.2 test vector. */
+	static const uint8_t kRfcKey[32] __attribute__((aligned(4))) = {
+		0x80, 0x81, 0x82, 0x83, 0x84, 0x85, 0x86, 0x87,
+		0x88, 0x89, 0x8a, 0x8b, 0x8c, 0x8d, 0x8e, 0x8f,
+		0x90, 0x91, 0x92, 0x93, 0x94, 0x95, 0x96, 0x97,
+		0x98, 0x99, 0x9a, 0x9b, 0x9c, 0x9d, 0x9e, 0x9f
+	};
+	static const uint8_t kRfcIv[12] __attribute__((aligned(4))) = {
+		0x07, 0x00, 0x00, 0x00, 0x40, 0x41, 0x42, 0x43, 0x44, 0x45, 0x46, 0x47
+	};
+	static const uint8_t kRfcAad[12] __attribute__((aligned(4))) = {
+		0x50, 0x51, 0x52, 0x53, 0xc0, 0xc1, 0xc2, 0xc3, 0xc4, 0xc5, 0xc6, 0xc7
+	};
+	static const char kRfcPtStr[] __attribute__((aligned(4))) =
+		"Ladies and Gentlemen of the class of '99: If I could offer you only one tip for the future, sunscreen would be it.";
+	static const uint8_t kRfcCt[114] __attribute__((aligned(4))) = {
+		0xd3, 0x1a, 0x8d, 0x34, 0x64, 0x8e, 0x60, 0xdb, 0x7b, 0x86, 0xaf, 0xbc, 0x53, 0xef, 0x7e, 0xc2,
+		0xa4, 0xad, 0xed, 0x51, 0x29, 0x6e, 0x08, 0xfe, 0xa9, 0xe2, 0xb5, 0xa7, 0x36, 0xee, 0x62, 0xd6,
+		0x3d, 0xbe, 0xa4, 0x5e, 0x8c, 0xa9, 0x67, 0x12, 0x82, 0xfa, 0xfb, 0x69, 0xda, 0x92, 0x72, 0x8b,
+		0x1a, 0x71, 0xde, 0x0a, 0x9e, 0x06, 0x0b, 0x29, 0x05, 0xd6, 0xa5, 0xb6, 0x7e, 0xcd, 0x3b, 0x36,
+		0x92, 0xdd, 0xbd, 0x7f, 0x2d, 0x77, 0x8b, 0x8c, 0x98, 0x03, 0xae, 0xe3, 0x28, 0x09, 0x1b, 0x58,
+		0xfa, 0xb3, 0x24, 0xe4, 0xfa, 0xd6, 0x75, 0x94, 0x55, 0x85, 0x80, 0x8b, 0x48, 0x31, 0xd7, 0xbc,
+		0x3f, 0xf4, 0xde, 0xf0, 0x8e, 0x4b, 0x7a, 0x9d, 0xe5, 0x76, 0xd2, 0x65, 0x86, 0xce, 0xc6, 0x4b,
+		0x61, 0x16
+	};
+	static const uint8_t kRfcTag[16]     = { 0x1a, 0xe1, 0x0b, 0x59, 0x4f, 0x09, 0xe2, 0x6a, 0x7e, 0x90, 0x2e, 0xcb, 0xd0, 0x60, 0x06, 0x91 };
+	static const uint8_t kRfcEmptyTag[16]= { 0xe6, 0x22, 0xe5, 0x64, 0x7a, 0x38, 0xd9, 0x67, 0xa7, 0xec, 0xbc, 0xb4, 0x6c, 0x7f, 0x67, 0x5c };
+	static const uint8_t kZeroEmptyTag[16]={ 0x4e, 0xb9, 0x72, 0xc9, 0xa8, 0xfb, 0x3a, 0x1b, 0x38, 0x2b, 0xb4, 0xd3, 0x6f, 0x5f, 0xfa, 0xd1 };
+	static const uint8_t kZero16Ct[16]   = { 0x9f, 0x07, 0xe7, 0xbe, 0x55, 0x51, 0x38, 0x7a, 0x98, 0xba, 0x97, 0x7c, 0x73, 0x2d, 0x08, 0x0d };
+	static const uint8_t kZero16Tag[16]  = { 0xc3, 0x4a, 0x88, 0x04, 0x73, 0x20, 0xf5, 0x2a, 0xa2, 0xc6, 0x68, 0x3e, 0xf8, 0x08, 0x4d, 0x2f };
+
+	static const gcm_kat_vec_t kats[] = {
+		{ "RFC8439 Sec2.8.2 (114B)", kRfcKey,  32U, kRfcIv,  12U, kRfcAad, 12U, (const uint8_t *)kRfcPtStr, kRfcCt,    114U, kRfcTag      },
+		{ "RFC8439 empty+AAD12",     kRfcKey,  32U, kRfcIv,  12U, kRfcAad, 12U, NULL,      NULL,        0U, kRfcEmptyTag },
+		{ "ChaCha20 zero empty",     kZeroKey, 32U, kZeroIv, 12U, NULL,     0U, NULL,      NULL,        0U, kZeroEmptyTag},
+		{ "ChaCha20 zero 16B",       kZeroKey, 32U, kZeroIv, 12U, NULL,     0U, kPtZero16, kZero16Ct,  16U, kZero16Tag   },
+	};
+
+	int fail = 0;
+	printf("\n=== RFC 8439 ChaCha20-Poly1305 KAT tests ===\n");
+	for(size_t i = 0U; i < (sizeof(kats) / sizeof(kats[0])); ++i) {
+		if(test_chacha_kat_vector(&kats[i]) != 0) {
+			fail = -1;
+		} else {
+			printf("[PASS] %-24s (SW)\n", kats[i].name);
+		}
+	}
+
+	/* Cross-check streaming API against one-shot wolfCrypt wrapper on RFC 8439 Section 2.8.2. */
+	__attribute__((aligned(4))) uint8_t oneShotCt[114] = { 0 };
+	__attribute__((aligned(4))) uint8_t oneShotDec[114] = { 0 };
+	uint8_t oneShotTag[16] = { 0 };
+	int r = wc_ChaCha20Poly1305_Encrypt(kRfcKey, kRfcIv, kRfcAad, sizeof(kRfcAad),
+			(const uint8_t *)kRfcPtStr, sizeof(kRfcCt), oneShotCt, oneShotTag);
+	if(r != 0 || memcmp(oneShotCt, kRfcCt, sizeof(kRfcCt)) != 0
+			|| memcmp(oneShotTag, kRfcTag, sizeof(kRfcTag)) != 0) {
+		printf("[FAIL] ChaCha one-shot enc ret=%d\n", r);
+		fail = -1;
+	} else {
+		r = wc_ChaCha20Poly1305_Decrypt(kRfcKey, kRfcIv, kRfcAad, sizeof(kRfcAad), oneShotCt,
+				sizeof(oneShotCt), oneShotTag, oneShotDec);
+		if(r != 0 || memcmp(oneShotDec, kRfcPtStr, sizeof(kRfcCt)) != 0) {
+			printf("[FAIL] ChaCha one-shot dec ret=%d\n", r);
+			fail = -1;
+		} else {
+			printf("[PASS] %-24s (one-shot cross-check)\n", "RFC8439 Sec2.8.2");
+		}
+	}
+
+	printf("=== CHACHA20 KAT RESULT: %s ===\n", (fail == 0) ? "ALL PASSED" : "FAILED");
+	return fail;
+}
+
+int crypto_tests_run_chacha20_edge(uint8_t *ptBuf, uint8_t *workBuf, size_t bufCap) {
+	static const uint8_t kKey[32] = {
+		0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f,
+		0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18, 0x19, 0x1a, 0x1b, 0x1c, 0x1d, 0x1e, 0x1f
+	};
+	static const uint8_t kIv[12] = {
+		0xca, 0xfe, 0xba, 0xbe, 0xfa, 0xce, 0xdb, 0xad, 0xde, 0xca, 0xf8, 0x88
+	};
+	static __attribute__((aligned(4))) uint8_t testAad[128];
+
+	if(ptBuf == NULL || workBuf == NULL || bufCap < CRYPTO_TEST_LARGE_SZ) {
+		printf("[FAIL] invalid ChaCha test buffer (cap=%lu, need>=%u)\n",
+				(unsigned long)bufCap, (unsigned)CRYPTO_TEST_LARGE_SZ);
+		return -1;
+	}
+	if((((uintptr_t)ptBuf & 3U) != 0U) || (((uintptr_t)workBuf & 3U) != 0U)) {
+		printf("[FAIL] ChaCha test buffers must be 4-byte aligned\n");
+		return -1;
+	}
+
+	for(size_t i = 0U; i < CRYPTO_TEST_LARGE_SZ; ++i) {
+		ptBuf[i] = (uint8_t)(i * 31U + 7U);
+	}
+	for(size_t i = 0U; i < sizeof(testAad); ++i) {
+		testAad[i] = (uint8_t)(i ^ 0x5AU);
+	}
+
+	const struct {
+		const char *name;
+		const uint8_t *aad;
+		word32 aadSz;
+		word32 sz;
+	} cases[] = {
+		{ "ChaCha20 AAD=13",   testAad,     13U,    32U },
+		{ "ChaCha20 AAD unal", testAad + 1, 16U,    32U },
+		{ "ChaCha20 AAD=128",  testAad,    128U,    32U },
+		{ "ChaCha20 65536B",   testAad,     16U, 65536U },
+		{ "ChaCha20 65537B",   testAad,     16U, 65537U },
+	};
+
+	int fail = 0;
+	printf("\n=== ChaCha20-Poly1305 edge & large-buffer tests ===\n");
+	for(size_t i = 0U; i < (sizeof(cases) / sizeof(cases[0])); ++i) {
+		uint8_t tag[16] = { 0 };
+		uint32_t cycEnc = 0U, cycDec = 0U;
+
+		int ret = run_chacha20_once(1, kKey, kIv, cases[i].aad, cases[i].aadSz, ptBuf, workBuf,
+				cases[i].sz, tag, &cycEnc);
+		if(ret != 0) {
+			printf("[FAIL] %s enc ret=%d\n", cases[i].name, ret);
+			fail = -1;
+			continue;
+		}
+		/* Decrypt in-place inside workBuf to verify both round-trip and in-place streaming. */
+		ret = run_chacha20_once(0, kKey, kIv, cases[i].aad, cases[i].aadSz, workBuf, workBuf,
+				cases[i].sz, tag, &cycDec);
+		if(ret != 0 || memcmp(workBuf, ptBuf, cases[i].sz) != 0) {
+			printf("[FAIL] %s dec ret=%d\n", cases[i].name, ret);
+			fail = -1;
+			continue;
+		}
+		printf("[PASS] %-22s sz=%-5lu SW_enc=%lu SW_dec=%lu cyc\n", cases[i].name,
+				(unsigned long)cases[i].sz, (unsigned long)cycEnc, (unsigned long)cycDec);
+	}
+
+	/* Negative auth checks: decrypt into negOut so workBuf keeps valid ciphertext across checks. */
+	__attribute__((aligned(4))) uint8_t negOut[32] = { 0 };
+	uint8_t negTag[16] = { 0 };
+	const word32 negSz = 32U;
+	int ret = run_chacha20_once(1, kKey, kIv, testAad, 16U, ptBuf, workBuf, negSz, negTag, NULL);
+	if(ret != 0) {
+		printf("[FAIL] ChaCha neg setup ret=%d\n", ret);
+		fail = -1;
+	} else {
+		negTag[0] ^= 0x01U;
+		ret = run_chacha20_once(0, kKey, kIv, testAad, 16U, workBuf, negOut, negSz, negTag, NULL);
+		if(ret != MAC_CMP_FAILED_E) {
+			printf("[FAIL] ChaCha bad tag: exp %d, got %d\n", MAC_CMP_FAILED_E, ret);
+			fail = -1;
+		}
+		negTag[0] ^= 0x01U;
+
+		workBuf[0] ^= 0x01U;
+		ret = run_chacha20_once(0, kKey, kIv, testAad, 16U, workBuf, negOut, negSz, negTag, NULL);
+		if(ret != MAC_CMP_FAILED_E) {
+			printf("[FAIL] ChaCha bad ct: exp %d, got %d\n", MAC_CMP_FAILED_E, ret);
+			fail = -1;
+		}
+		workBuf[0] ^= 0x01U;
+
+		testAad[0] ^= 0x01U;
+		ret = run_chacha20_once(0, kKey, kIv, testAad, 16U, workBuf, negOut, negSz, negTag, NULL);
+		testAad[0] ^= 0x01U;
+		if(ret != MAC_CMP_FAILED_E) {
+			printf("[FAIL] ChaCha bad aad: exp %d, got %d\n", MAC_CMP_FAILED_E, ret);
+			fail = -1;
+		}
+	}
+	if(fail == 0) {
+		printf("[PASS] ChaCha20 negative auth checks (MAC_CMP_FAILED_E=%d)\n", MAC_CMP_FAILED_E);
+	}
+	printf("=== CHACHA20 EDGE RESULT: %s ===\n", (fail == 0) ? "ALL PASSED" : "FAILED");
+	return fail;
+}
+
 int crypto_tests_run_all(uint8_t *ptBuf, uint8_t *workBuf, size_t bufCap) {
 	int rKat = crypto_tests_run_aes_gcm_kat();
 	int rEdge = crypto_tests_run_aes_gcm_edge(ptBuf, workBuf, bufCap);
 	int rCrc = crypto_tests_run_crc32();
-	return (rKat == 0 && rEdge == 0 && rCrc == 0) ? 0 : -1;
+	int rChaKat = crypto_tests_run_chacha20_kat();
+	int rChaEdge = crypto_tests_run_chacha20_edge(ptBuf, workBuf, bufCap);
+	return (rKat == 0 && rEdge == 0 && rCrc == 0 && rChaKat == 0 && rChaEdge == 0) ? 0 : -1;
 }

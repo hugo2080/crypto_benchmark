@@ -11,6 +11,8 @@
 #include <string.h>
 #include <wolfssl/wolfcrypt/settings.h>
 #include <wolfssl/wolfcrypt/aes.h>
+#include <wolfssl/wolfcrypt/chacha20_poly1305.h>
+#include <wolfssl/wolfcrypt/memory.h>
 
 #include "bench_timer.h"
 #include "hw_crypto_cb.h"
@@ -100,13 +102,65 @@ static void compute_series_stats(const uint32_t *samples, uint32_t count,
 /* Volatile sink defeats dead-code elimination across -O0/-Os/-O2/-O3 optimization levels. */
 static volatile uint8_t s_bench_sink = 0U;
 
+typedef struct {
+	bench_algo_t algo;
+	union {
+		Aes aes;
+		ChaChaPoly_Aead aead;
+	} state;
+	const uint8_t *key;
+	const uint8_t *iv;
+	word32 ivSz;
+	const uint8_t *aad;
+	word32 aadSz;
+} bench_ctx_t;
+
+/* Execute one AEAD operation without heap allocations (WOLFSSL_SMALL_STACK-safe for ChaCha20). */
+static BENCH_RAMFUNC int bench_aead_op(bench_ctx_t *ctx, bench_dir_t dir, const uint8_t *inPtr,
+		uint8_t *outPtr, word32 sz, uint8_t *tag, word32 tagSz) {
+	if(ctx->algo == BENCH_ALGO_CHACHA20_POLY1305) {
+		int isEnc = (dir == BENCH_DIR_ENC)
+				? CHACHA20_POLY1305_AEAD_ENCRYPT
+				: CHACHA20_POLY1305_AEAD_DECRYPT;
+		/* ChaCha20-Poly1305 derives Poly1305 OTK per (key, IV), so Init runs per message. */
+		int ret = wc_ChaCha20Poly1305_Init(&ctx->state.aead, ctx->key, ctx->iv, isEnc);
+		if(ret == 0) {
+			ret = wc_ChaCha20Poly1305_UpdateAad(&ctx->state.aead, ctx->aad, ctx->aadSz);
+		}
+		if(ret == 0) {
+			ret = wc_ChaCha20Poly1305_UpdateData(&ctx->state.aead, inPtr, outPtr, sz);
+		}
+		if(dir == BENCH_DIR_ENC) {
+			if(ret == 0) {
+				ret = wc_ChaCha20Poly1305_Final(&ctx->state.aead, tag);
+			}
+		} else {
+			uint8_t calcTag[CHACHA20_POLY1305_AEAD_AUTHTAG_SIZE];
+			if(ret == 0) {
+				ret = wc_ChaCha20Poly1305_Final(&ctx->state.aead, calcTag);
+			}
+			if(ret == 0) {
+				ret = wc_ChaCha20Poly1305_CheckTag(tag, calcTag);
+			}
+		}
+		return ret;
+	}
+
+	if(dir == BENCH_DIR_ENC) {
+		return wc_AesGcmEncrypt(&ctx->state.aes, outPtr, inPtr, sz, ctx->iv, ctx->ivSz, tag, tagSz,
+				ctx->aad, ctx->aadSz);
+	}
+	return wc_AesGcmDecrypt(&ctx->state.aes, outPtr, inPtr, sz, ctx->iv, ctx->ivSz, tag, tagSz,
+			ctx->aad, ctx->aadSz);
+}
+
 /*
  * Run one AEAD operation inside an IRQ-disabled, barrier-bracketed window placed in SRAM.
  * Note: with PRIMASK=1, SysTick freezes so HAL CRYP timeout cannot expire; valid AES HW finishes normally.
  */
-static BENCH_RAMFUNC int bench_exec_once(Aes *aes, bench_dir_t dir, const uint8_t *inPtr,
-		uint8_t *outPtr, word32 sz, const uint8_t *iv, word32 ivSz, const uint8_t *aad,
-		word32 aadSz, uint8_t *tag, word32 tagSz, uint32_t *rawCycOut, uint32_t *usOut) {
+static BENCH_RAMFUNC int bench_exec_once(bench_ctx_t *ctx, bench_dir_t dir, const uint8_t *inPtr,
+		uint8_t *outPtr, word32 sz, uint8_t *tag, word32 tagSz, uint32_t *rawCycOut,
+		uint32_t *usOut) {
 	uint32_t primask = __get_PRIMASK();
 	__disable_irq();
 	__DSB();
@@ -116,12 +170,7 @@ static BENCH_RAMFUNC int bench_exec_once(Aes *aes, bench_dir_t dir, const uint8_
 	uint32_t t0_cyc = bench_timer_DWT_read();
 	__asm__ volatile("" ::: "memory");
 
-	int ret;
-	if(dir == BENCH_DIR_ENC) {
-		ret = wc_AesGcmEncrypt(aes, outPtr, inPtr, sz, iv, ivSz, tag, tagSz, aad, aadSz);
-	} else {
-		ret = wc_AesGcmDecrypt(aes, outPtr, inPtr, sz, iv, ivSz, tag, tagSz, aad, aadSz);
-	}
+	int ret = bench_aead_op(ctx, dir, inPtr, outPtr, sz, tag, tagSz);
 
 	__asm__ volatile("" ::: "memory");
 	uint32_t t1_cyc = bench_timer_DWT_read();
@@ -167,51 +216,69 @@ int crypto_bench_run(bench_algo_t algo, bench_mode_t mode, bench_dir_t dir, uint
 	if((((uintptr_t)ptBuf & 3U) != 0U) || (((uintptr_t)workBuf & 3U) != 0U)) {
 		return -2;
 	}
+	if(algo == BENCH_ALGO_CHACHA20_POLY1305 && mode != BENCH_MODE_SW) {
+		return -3;
+	}
 
 	for(uint32_t i = 0U; i < sz; ++i) {
 		ptBuf[i] = (uint8_t)(i * 31U + 7U);
 	}
 
-	word32 keyLen = (algo == BENCH_ALGO_AES128_GCM) ? 16U : 32U;
-	int devId = (mode == BENCH_MODE_HW) ? STM32_HW_DEVID : INVALID_DEVID;
+	bench_ctx_t ctx;
+	memset(&ctx, 0, sizeof(ctx));
+	ctx.algo = algo;
+	ctx.key = kKey;
+	ctx.iv = kIv;
+	ctx.ivSz = (word32)sizeof(kIv);
+	ctx.aad = kAad;
+	ctx.aadSz = (word32)sizeof(kAad);
 
-	/* wc_AesInit must precede wc_AesGcmSetKey so wolfCrypt stores the raw key in devKey for HW mode. */
-	Aes aes;
-	int ret = wc_AesInit(&aes, NULL, devId);
-	if(ret != 0) {
-		return ret;
-	}
+	int ret = 0;
+	uint8_t aesInitialized = 0U;
+	if(algo != BENCH_ALGO_CHACHA20_POLY1305) {
+		word32 keyLen = (algo == BENCH_ALGO_AES128_GCM) ? 16U : 32U;
+		int devId = (mode == BENCH_MODE_HW) ? STM32_HW_DEVID : INVALID_DEVID;
 
-	/* Perform key setup once outside the timed loop so measurements isolate per-message crypto cost. */
-	ret = wc_AesGcmSetKey(&aes, kKey, keyLen);
-	if(ret != 0) {
-		wc_AesFree(&aes);
-		return ret;
+		/* wc_AesInit must precede wc_AesGcmSetKey so wolfCrypt stores raw key in devKey for HW. */
+		ret = wc_AesInit(&ctx.state.aes, NULL, devId);
+		if(ret != 0) {
+			return ret;
+		}
+		aesInitialized = 1U;
+
+		/* Perform key setup once outside the timed loop so measurements isolate per-message cost. */
+		ret = wc_AesGcmSetKey(&ctx.state.aes, kKey, keyLen);
+		if(ret != 0) {
+			wc_AesFree(&ctx.state.aes);
+			return ret;
+		}
 	}
 
 	__attribute__((aligned(4))) uint8_t tag[16] = {0};
 	const uint8_t *inPtr = NULL;
 	uint8_t *outPtr = NULL;
+	/* UpdateData rejects NULL even at sz == 0, whereas AES-GCM allows NULL to skip payload reads. */
+	uint8_t passNonNull = (algo == BENCH_ALGO_CHACHA20_POLY1305) ? 1U : 0U;
 
 	if(dir == BENCH_DIR_ENC) {
-		/* NULL payload pointers exercise GMAC (sz == 0) cleanly without failing argument checks. */
-		inPtr = (sz > 0U) ? ptBuf : NULL;
-		outPtr = (sz > 0U) ? workBuf : NULL;
+		inPtr = (sz > 0U || passNonNull) ? ptBuf : NULL;
+		outPtr = (sz > 0U || passNonNull) ? workBuf : NULL;
 	} else {
 		/*
 		 * Pre-generate a valid ciphertext and tag, then decrypt non-in-place (workBuf -> ptBuf)
-		 * so repeated iterations do not overwrite ciphertext and trigger AES_GCM_AUTH_E.
+		 * so repeated iterations do not overwrite ciphertext and trigger tag auth failure.
 		 */
-		const uint8_t *preIn = (sz > 0U) ? ptBuf : NULL;
-		uint8_t *preOut = (sz > 0U) ? workBuf : NULL;
-		ret = wc_AesGcmEncrypt(&aes, preOut, preIn, (word32)sz, kIv, sizeof(kIv), tag, sizeof(tag),
-				kAad, sizeof(kAad));
+		const uint8_t *preIn = (sz > 0U || passNonNull) ? ptBuf : NULL;
+		uint8_t *preOut = (sz > 0U || passNonNull) ? workBuf : NULL;
+		ret = bench_aead_op(&ctx, BENCH_DIR_ENC, preIn, preOut, (word32)sz, tag, sizeof(tag));
 		if(ret != 0) {
-			wc_AesFree(&aes);
+			if(aesInitialized != 0U) {
+				wc_AesFree(&ctx.state.aes);
+			}
 			return ret;
 		}
-		inPtr = (sz > 0U) ? workBuf : NULL;
-		outPtr = (sz > 0U) ? ptBuf : NULL;
+		inPtr = (sz > 0U || passNonNull) ? workBuf : NULL;
+		outPtr = (sz > 0U || passNonNull) ? ptBuf : NULL;
 	}
 
 	uint32_t dwtOvh = bench_timer_get_dwt_overhead();
@@ -223,10 +290,14 @@ int crypto_bench_run(bench_algo_t algo, bench_mode_t mode, bench_dir_t dir, uint
 		uint32_t rawCyc = 0U;
 		uint32_t dtUs = 0U;
 
-		ret = bench_exec_once(&aes, dir, inPtr, outPtr, (word32)sz, kIv, sizeof(kIv), kAad,
-				sizeof(kAad), tag, sizeof(tag), &rawCyc, &dtUs);
+		ret = bench_exec_once(&ctx, dir, inPtr, outPtr, (word32)sz, tag, sizeof(tag), &rawCyc,
+				&dtUs);
 		if(ret != 0) {
-			wc_AesFree(&aes);
+			if(aesInitialized != 0U) {
+				wc_AesFree(&ctx.state.aes);
+			} else {
+				wc_ForceZero(&ctx.state.aead, sizeof(ctx.state.aead));
+			}
 			return ret;
 		}
 
@@ -261,7 +332,11 @@ int crypto_bench_run(bench_algo_t algo, bench_mode_t mode, bench_dir_t dir, uint
 	stats->max_us = usStats.max;
 	stats->std_us_x100 = usStats.std_x100;
 
-	wc_AesFree(&aes);
+	if(aesInitialized != 0U) {
+		wc_AesFree(&ctx.state.aes);
+	} else {
+		wc_ForceZero(&ctx.state.aead, sizeof(ctx.state.aead));
+	}
 	return 0;
 }
 
