@@ -184,13 +184,19 @@ static void handle_command(char *line, uint8_t *ptBuf, uint8_t *workBuf, size_t 
 	}
 
 	if(strcmp(tok, "PING") == 0) {
+#ifdef WOLFSSL_ARMASM
+		const int armAsmEnabled = 1;
+#else
+		const int armAsmEnabled = 0;
+#endif
 		send_json_frame(
 				"{\"cmd\":\"ping\",\"status\":\"ok\",\"mcu\":\"STM32U385\","
 				"\"sysclk_hz\":%lu,\"tim2_hz\":1000000,\"buf_cap\":%lu,"
-				"\"dwt_ovh\":%lu,\"max_iters\":%u,\"ramfunc\":%d,\"tables_in_ram\":%d,\"proto_crc\":1}",
+				"\"dwt_ovh\":%lu,\"max_iters\":%u,\"ramfunc\":%d,\"tables_in_ram\":%d,"
+				"\"armasm\":%d,\"proto_crc\":1}",
 				(unsigned long)HAL_RCC_GetSysClockFreq(), (unsigned long)bufCap,
 				(unsigned long)bench_timer_get_dwt_overhead(), (unsigned)BENCH_MAX_SAMPLES,
-				(int)BENCH_USE_RAMFUNC, (int)BENCH_AES_TABLES_IN_RAM);
+				(int)BENCH_USE_RAMFUNC, (int)BENCH_AES_TABLES_IN_RAM, armAsmEnabled);
 		return;
 	}
 

@@ -84,8 +84,8 @@ SECTIONS
   .rodata :
   {
     . = ALIGN(4);
-    *(.rodata)         /* .rodata sections (constants, strings, etc.) */
-    *(.rodata*)        /* .rodata* sections (constants, strings, etc.) */
+    *(EXCLUDE_FILE(*thumb2-aes-asm_c.o) .rodata)         /* .rodata sections (constants, strings, etc.) */
+    *(EXCLUDE_FILE(*thumb2-aes-asm_c.o) .rodata*)        /* .rodata* sections (constants, strings, etc.) */
     . = ALIGN(4);
   } >FLASH
 
@@ -140,10 +140,11 @@ SECTIONS
   /* Initialized data sections into "RAM" Ram type memory */
   .data :
   {
-    . = ALIGN(4);
+    . = ALIGN(8);
     _sdata = .;        /* create a global symbol at data start */
     *(.data)           /* .data sections */
     *(.data*)          /* .data* sections */
+    *thumb2-aes-asm_c.o(.rodata .rodata*) /* Copy Thumb-2 AES/GCM lookup tables into SRAM */
     *(.RamFunc)        /* .RamFunc sections */
     *(.RamFunc*)       /* .RamFunc* sections */
 

@@ -117,9 +117,20 @@
 #define WOLFSSL_NO_SHAKE256
 
 /* ------------------------------------------------------------------------- */
+/* Crypto Acceleration */
+/* ------------------------------------------------------------------------- */
+#define WOLFSSL_ARMASM
+#define WOLFSSL_ARMASM_INLINE
+/* Cortex-M33 has no ARMv8-A AESE/PMULL or NEON instructions, so force Thumb-2 paths. */
+#define WOLFSSL_ARMASM_NO_HW_CRYPTO
+#define WOLFSSL_ARMASM_NO_NEON
+#define WOLFSSL_ARMASM_THUMB2
+#define WOLFSSL_ARM_ARCH 7
+
+/* ------------------------------------------------------------------------- */
 /* Benchmark requirements */
 /* ------------------------------------------------------------------------- */
-/* Set to 1 to copy wolfCrypt const tables (AES Te/Td/rcon/Td4) into SRAM (.data*) at boot. */
+/* Set to 1 to copy C AES const tables (and Thumb-2 AES/GCM tables via .ld) into SRAM at boot. */
 #define BENCH_AES_TABLES_IN_RAM 1
 
 #if BENCH_AES_TABLES_IN_RAM
