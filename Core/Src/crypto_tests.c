@@ -18,8 +18,10 @@
 #include "bench_timer.h"
 #include "crc.h"
 #include "hw_crypto_cb.h"
+#include "rng.h"
 
-#define CRYPTO_TEST_LARGE_SZ 65537U
+#define CRYPTO_TEST_LARGE_SZ   65537U
+#define CRYPTO_TEST_PATTERN_SZ 256U
 
 typedef struct {
 	const char *name;
@@ -43,6 +45,65 @@ static uint32_t fnv1a_32(const uint8_t *data, size_t len) {
 	}
 	return h;
 }
+
+typedef struct {
+	const char *tag;
+	uint8_t fillByte;
+	uint8_t useRng;
+} test_pattern_spec_t;
+
+static const test_pattern_spec_t kPatternSpecs[] = {
+	{ "00",  0x00U, 0U },
+	{ "FF",  0xFFU, 0U },
+	{ "A5",  0xA5U, 0U },
+	{ "RNG", 0x00U, 1U },
+};
+
+/* Fill arbitrary byte buffer from STM32 hardware TRNG, recovering once from transient seed errors. */
+static int rng_fill_bytes(uint8_t *dst, size_t len) {
+	size_t offset = 0U;
+	while(offset < len) {
+		uint32_t rnd = 0U;
+		HAL_StatusTypeDef st = HAL_RNG_GenerateRandomNumber(&hrng, &rnd);
+		if(st != HAL_OK && (hrng.ErrorCode & HAL_RNG_ERROR_SEED) != 0U) {
+			/* STM32U3 HAL_RNG_GenerateRandomNumber returns early on SECS while holding hrng->Lock. */
+			__HAL_UNLOCK(&hrng);
+			if(HAL_RNGEx_RecoverSeedError(&hrng) == HAL_OK) {
+				st = HAL_RNG_GenerateRandomNumber(&hrng, &rnd);
+			}
+		}
+		if(st != HAL_OK) {
+			__HAL_UNLOCK(&hrng);
+			return -1;
+		}
+		size_t chunk = len - offset;
+		if(chunk > sizeof(rnd)) {
+			chunk = sizeof(rnd);
+		}
+		memcpy(dst + offset, &rnd, chunk);
+		offset += chunk;
+	}
+	return 0;
+}
+
+/* Populate key, IV, AAD, and plaintext uniformly with fixed byte patterns or hardware TRNG bytes. */
+static int fill_pattern_inputs(const test_pattern_spec_t *spec, uint8_t *key, size_t keyLen,
+		uint8_t *iv, size_t ivLen, uint8_t *aad, size_t aadLen, uint8_t *pt, size_t ptLen) {
+	if(spec->useRng != 0U) {
+		if(rng_fill_bytes(key, keyLen) != 0 || rng_fill_bytes(iv, ivLen) != 0
+				|| rng_fill_bytes(aad, aadLen) != 0 || rng_fill_bytes(pt, ptLen) != 0) {
+			return -1;
+		}
+		return 0;
+	}
+	memset(key, spec->fillByte, keyLen);
+	memset(iv, spec->fillByte, ivLen);
+	memset(aad, spec->fillByte, aadLen);
+	memset(pt, spec->fillByte, ptLen);
+	return 0;
+}
+
+static int run_pattern_suite(uint8_t *ptBuf, uint8_t *workBuf, int testAes, int testChaCha);
 
 static int run_gcm_once(int devId, int enc, const uint8_t *key, word32 keyLen, const uint8_t *iv,
 		word32 ivSz, const uint8_t *aad, word32 aadSz, const uint8_t *in, uint8_t *out, word32 sz,
@@ -333,6 +394,8 @@ int crypto_tests_run_aes_gcm_edge(uint8_t *ptBuf, uint8_t *workBuf, size_t bufCa
 	if(test_gcm_crosscheck("AES128 65536B",   ptBuf, workBuf, key256, 16U, iv, 12U, test_aad,     16U, 65536U, 16U) != 0) fail = -1;
 	if(test_gcm_crosscheck("AES256 65537B",   ptBuf, workBuf, key256, 32U, iv, 12U, test_aad,     16U, 65537U, 16U) != 0) fail = -1;
 	if(test_gcm_neg_and_fallback(ptBuf, workBuf, test_aad, key256, iv) != 0) fail = -1;
+	if(run_pattern_suite(ptBuf, workBuf, 1, 0) != 0) fail = -1;
+
 	printf("=== EDGE RESULT: %s ===\n", (fail == 0) ? "ALL PASSED" : "FAILED");
 	return fail;
 }
@@ -530,6 +593,89 @@ int crypto_tests_run_chacha20_kat(void) {
 	return fail;
 }
 
+static int test_chacha_crosscheck(const char *name, const uint8_t *ptBuf, uint8_t *workBuf,
+		const uint8_t *key, const uint8_t *iv, const uint8_t *aad, word32 aadSz, word32 sz) {
+	uint8_t tagStream[CHACHA20_POLY1305_AEAD_AUTHTAG_SIZE] = { 0 };
+	uint8_t tagOneShot[CHACHA20_POLY1305_AEAD_AUTHTAG_SIZE] = { 0 };
+	uint32_t cycEnc = 0U, cycDec = 0U;
+
+	int ret = run_chacha20_once(1, key, iv, aad, aadSz, ptBuf, workBuf, sz, tagStream, &cycEnc);
+	if(ret != 0) {
+		printf("[FAIL] %s: stream enc ret=%d\n", name, ret);
+		return -1;
+	}
+	uint32_t hashStream = fnv1a_32(workBuf, sz);
+
+	ret = run_chacha20_once(0, key, iv, aad, aadSz, workBuf, workBuf, sz, tagStream, &cycDec);
+	if(ret != 0 || (sz > 0U && memcmp(workBuf, ptBuf, sz) != 0)) {
+		printf("[FAIL] %s: stream dec ret=%d\n", name, ret);
+		return -1;
+	}
+
+	/* Scrub scratch buffer, then verify one-shot API parity against streaming CT/tag and decrypt. */
+	if(sz > 0U) {
+		memset(workBuf, 0xAA, sz);
+	}
+	ret = wc_ChaCha20Poly1305_Encrypt(key, iv, aad, aadSz, ptBuf, sz, workBuf, tagOneShot);
+	if(ret != 0) {
+		printf("[FAIL] %s: one-shot enc ret=%d\n", name, ret);
+		return -1;
+	}
+	uint32_t hashOneShot = fnv1a_32(workBuf, sz);
+	if(hashOneShot != hashStream || memcmp(tagOneShot, tagStream, sizeof(tagStream)) != 0) {
+		printf("[FAIL] %s: stream vs one-shot mismatch\n", name);
+		return -1;
+	}
+	ret = wc_ChaCha20Poly1305_Decrypt(key, iv, aad, aadSz, workBuf, sz, tagOneShot, workBuf);
+	if(ret != 0 || (sz > 0U && memcmp(workBuf, ptBuf, sz) != 0)) {
+		printf("[FAIL] %s: one-shot dec ret=%d\n", name, ret);
+		return -1;
+	}
+
+	printf("[PASS] %-22s sz=%-5lu SW_enc=%lu SW_dec=%lu cyc\n", name, (unsigned long)sz,
+			(unsigned long)cycEnc, (unsigned long)cycDec);
+	return 0;
+}
+
+/* Cross-check all-00, all-FF, 0xA5 alternating, and hardware-TRNG inputs across requested ciphers. */
+static int run_pattern_suite(uint8_t *ptBuf, uint8_t *workBuf, int testAes, int testChaCha) {
+	int fail = 0;
+	for(size_t p = 0U; p < (sizeof(kPatternSpecs) / sizeof(kPatternSpecs[0])); ++p) {
+		__attribute__((aligned(4))) uint8_t patKey[32] = { 0 };
+		__attribute__((aligned(4))) uint8_t patIv[12] = { 0 };
+		__attribute__((aligned(4))) uint8_t patAad[16] = { 0 };
+		char label[24];
+
+		if(fill_pattern_inputs(&kPatternSpecs[p], patKey, sizeof(patKey), patIv, sizeof(patIv),
+				patAad, sizeof(patAad), ptBuf, CRYPTO_TEST_PATTERN_SZ) != 0) {
+			printf("[FAIL] %s pat=%s input init\n", testAes ? "AES" : "ChaCha20",
+					kPatternSpecs[p].tag);
+			fail = -1;
+			continue;
+		}
+		if(testAes != 0) {
+			snprintf(label, sizeof(label), "AES128 pat=%s", kPatternSpecs[p].tag);
+			if(test_gcm_crosscheck(label, ptBuf, workBuf, patKey, 16U, patIv, 12U, patAad,
+					sizeof(patAad), CRYPTO_TEST_PATTERN_SZ, 16U) != 0) {
+				fail = -1;
+			}
+			snprintf(label, sizeof(label), "AES256 pat=%s", kPatternSpecs[p].tag);
+			if(test_gcm_crosscheck(label, ptBuf, workBuf, patKey, 32U, patIv, 12U, patAad,
+					sizeof(patAad), CRYPTO_TEST_PATTERN_SZ, 16U) != 0) {
+				fail = -1;
+			}
+		}
+		if(testChaCha != 0) {
+			snprintf(label, sizeof(label), "ChaCha20 pat=%s", kPatternSpecs[p].tag);
+			if(test_chacha_crosscheck(label, ptBuf, workBuf, patKey, patIv, patAad,
+					sizeof(patAad), CRYPTO_TEST_PATTERN_SZ) != 0) {
+				fail = -1;
+			}
+		}
+	}
+	return fail;
+}
+
 int crypto_tests_run_chacha20_edge(uint8_t *ptBuf, uint8_t *workBuf, size_t bufCap) {
 	static const uint8_t kKey[32] = {
 		0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f,
@@ -631,6 +777,10 @@ int crypto_tests_run_chacha20_edge(uint8_t *ptBuf, uint8_t *workBuf, size_t bufC
 	if(fail == 0) {
 		printf("[PASS] ChaCha20 negative auth checks (MAC_CMP_FAILED_E=%d)\n", MAC_CMP_FAILED_E);
 	}
+	if(run_pattern_suite(ptBuf, workBuf, 0, 1) != 0) {
+		fail = -1;
+	}
+
 	printf("=== CHACHA20 EDGE RESULT: %s ===\n", (fail == 0) ? "ALL PASSED" : "FAILED");
 	return fail;
 }

@@ -18,8 +18,8 @@
 int crypto_tests_run_aes_gcm_kat(void);
 
 /**
- * @brief  Run complementary AES-GCM edge, large-buffer (>=64KB), negative-auth,
- *         and SW-fallback tests not covered by the short NIST KAT vectors.
+ * @brief  Run complementary AES-GCM edge, large-buffer (>=64KB), pattern (00/FF/A5/RNG),
+ *         negative-auth, and SW-fallback tests not covered by the short NIST KAT vectors.
  * @param  ptBuf    4-byte aligned plaintext scratch buffer (>= 65537 bytes).
  * @param  workBuf  4-byte aligned ciphertext/output scratch buffer (>= 65537 bytes).
  * @param  bufCap   Capacity in bytes of each caller-provided buffer.
@@ -40,7 +40,8 @@ int crypto_tests_run_crc32(void);
 int crypto_tests_run_chacha20_kat(void);
 
 /**
- * @brief  Run ChaCha20-Poly1305 edge, large-buffer (>=64KB), and negative-auth tests.
+ * @brief  Run ChaCha20-Poly1305 edge, large-buffer (>=64KB), pattern (00/FF/A5/RNG),
+ *         and negative-auth tests.
  * @param  ptBuf    4-byte aligned plaintext scratch buffer (>= 65537 bytes).
  * @param  workBuf  4-byte aligned ciphertext/output scratch buffer (>= 65537 bytes).
  * @param  bufCap   Capacity in bytes of each caller-provided buffer.
