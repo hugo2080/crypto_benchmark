@@ -207,11 +207,11 @@ static void handle_command(char *line, uint8_t *ptBuf, uint8_t *workBuf, size_t 
 
 		if(scope == NULL || strcmp(scope, "ALL") == 0) {
 			r = crypto_tests_run_all(ptBuf, workBuf, bufCap);
-		} else if(strcmp(scope, "KAT") == 0) {
-			scopeOut = "kat";
-			int rAes = crypto_tests_run_aes_gcm_kat();
-			int rCha = crypto_tests_run_chacha20_kat();
-			r = (rAes == 0 && rCha == 0) ? 0 : -1;
+		} else if(strcmp(scope, "AES") == 0) {
+			scopeOut = "aes";
+			int rKat = crypto_tests_run_aes_gcm_kat();
+			int rEdge = crypto_tests_run_aes_gcm_edge(ptBuf, workBuf, bufCap);
+			r = (rKat == 0 && rEdge == 0) ? 0 : -1;
 		} else if(strcmp(scope, "EDGE") == 0) {
 			scopeOut = "edge";
 			int rAes = crypto_tests_run_aes_gcm_edge(ptBuf, workBuf, bufCap);
