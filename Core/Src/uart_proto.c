@@ -13,18 +13,32 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "adc.h"
+#include "aes.h"
 #include "bench_timer.h"
 #include "crc.h"
 #include "crypto_bench.h"
 #include "crypto_tests.h"
+#include "hw_crypto_cb.h"
+#include "rng.h"
 #include "usart.h"
 #include "user_settings.h"
 
+#include <wolfssl/wolfcrypt/aes.h>
+#include <wolfssl/wolfcrypt/chacha20_poly1305.h>
+
 #define RX_DMA_SZ     128U
 #define RX_RING_SZ    256U
-#define CMD_LINE_SZ   160U
-#define TX_JSON_SZ    512U
+#define CMD_LINE_SZ   256U
+#define TX_JSON_SZ    1024U
 #define CRC32_HEX_LEN 8U
+
+#define DEMO_IV_SZ    12U
+#define DEMO_TAG_SZ   16U
+#define DEMO_MAX_PT   96U
+#define DEMO_MAX_AAD  48U
+
+static uint32_t s_demo_seq = 0U;
 
 /* DMA fills dmaRxBuf until IDLE/TC; ISR pushes bytes into rxRing for main-loop line assembly. */
 static uint8_t dmaRxBuf[RX_DMA_SZ];
@@ -177,6 +191,255 @@ static int parse_u32(const char *s, uint32_t *out) {
 	return 0;
 }
 
+static void bytes_to_hex(const uint8_t *src, size_t len, char *dst) {
+	static const char kHex[] = "0123456789abcdef";
+	for(size_t i = 0U; i < len; ++i) {
+		dst[i * 2U] = kHex[(src[i] >> 4) & 0x0FU];
+		dst[i * 2U + 1U] = kHex[src[i] & 0x0FU];
+	}
+	dst[len * 2U] = '\0';
+}
+
+static int hex_nibble(char c) {
+	if(c >= '0' && c <= '9') {
+		return c - '0';
+	}
+	if(c >= 'a' && c <= 'f') {
+		return 10 + (c - 'a');
+	}
+	if(c >= 'A' && c <= 'F') {
+		return 10 + (c - 'A');
+	}
+	return -1;
+}
+
+static int parse_hex_bytes(const char *s, uint8_t *out, size_t expectedLen) {
+	if(s == NULL || strlen(s) != (expectedLen * 2U)) {
+		return -1;
+	}
+	for(size_t i = 0U; i < expectedLen; ++i) {
+		int hi = hex_nibble(s[i * 2U]);
+		int lo = hex_nibble(s[i * 2U + 1U]);
+		if(hi < 0 || lo < 0) {
+			return -1;
+		}
+		out[i] = (uint8_t)((hi << 4) | lo);
+	}
+	return 0;
+}
+
+/* Fill buffer from STM32 hardware TRNG, recovering once from transient seed errors. */
+static int demo_rng_fill(uint8_t *dst, size_t len) {
+	size_t offset = 0U;
+	while(offset < len) {
+		uint32_t rnd = 0U;
+		HAL_StatusTypeDef st = HAL_RNG_GenerateRandomNumber(&hrng, &rnd);
+		if(st != HAL_OK && (hrng.ErrorCode & HAL_RNG_ERROR_SEED) != 0U) {
+			__HAL_UNLOCK(&hrng);
+			if(HAL_RNGEx_RecoverSeedError(&hrng) == HAL_OK) {
+				st = HAL_RNG_GenerateRandomNumber(&hrng, &rnd);
+			}
+		}
+		if(st != HAL_OK) {
+			__HAL_UNLOCK(&hrng);
+			return -1;
+		}
+		size_t chunk = len - offset;
+		if(chunk > sizeof(rnd)) {
+			chunk = sizeof(rnd);
+		}
+		memcpy(dst + offset, &rnd, chunk);
+		offset += chunk;
+	}
+	return 0;
+}
+
+static void handle_demo_command(const char *sType, const char *sAlgo, const char *sMode,
+		const char *sFault, const char *sKeyHex) {
+	if(sType == NULL || sAlgo == NULL || sMode == NULL || sFault == NULL) {
+		send_err("demo", -1, "missing_args");
+		return;
+	}
+
+	int wantEnc = 0;
+	if(strcmp(sType, "PLAIN") == 0) {
+		wantEnc = 0;
+	} else if(strcmp(sType, "ENC") == 0) {
+		wantEnc = 1;
+	} else {
+		send_err("demo", -2, "bad_type");
+		return;
+	}
+
+	size_t keyLen = 16U;
+	int isChaCha = 0;
+	if(strcmp(sAlgo, "AES128_GCM") == 0) {
+		keyLen = 16U;
+	} else if(strcmp(sAlgo, "AES256_GCM") == 0) {
+		keyLen = 32U;
+	} else if(strcmp(sAlgo, "CHACHA20_POLY1305") == 0) {
+		keyLen = 32U;
+		isChaCha = 1;
+	} else {
+		send_err("demo", -3, "bad_algo");
+		return;
+	}
+
+	int useHw = 0;
+	if(strcmp(sMode, "SW") == 0) {
+		useHw = 0;
+	} else if(strcmp(sMode, "HW") == 0) {
+		if(isChaCha != 0) {
+			send_err("demo", -4, "hw_unsupported");
+			return;
+		}
+		useHw = 1;
+	} else {
+		send_err("demo", -4, "bad_mode");
+		return;
+	}
+
+	int faultFailOpen = 0;
+	int faultZeroKey = 0;
+	int faultReuseIv = 0;
+	if(strcmp(sFault, "NONE") == 0) {
+		/* Normal secure initialization */
+	} else if(strcmp(sFault, "FAIL_OPEN") == 0) {
+		faultFailOpen = 1;
+	} else if(strcmp(sFault, "ZERO_KEY") == 0) {
+		faultZeroKey = 1;
+	} else if(strcmp(sFault, "REUSE_IV") == 0) {
+		faultReuseIv = 1;
+	} else {
+		send_err("demo", -5, "bad_fault");
+		return;
+	}
+
+	int32_t temp_x10 = 0;
+	uint32_t vddaMv = 0U;
+	uint16_t rawTemp = 0U;
+	uint16_t rawVref = 0U;
+	if(adc_read_vsense(&temp_x10, &vddaMv, &rawTemp, &rawVref) != 0) {
+		send_err("demo", -20, "adc_failed");
+		return;
+	}
+
+	s_demo_seq++;
+	const char *sign = (temp_x10 < 0) ? "-" : "";
+	int32_t absT = (temp_x10 < 0) ? -temp_x10 : temp_x10;
+
+	__attribute__((aligned(4))) uint8_t ptBuf[DEMO_MAX_PT] = { 0 };
+	__attribute__((aligned(4))) uint8_t ctBuf[DEMO_MAX_PT] = { 0 };
+	__attribute__((aligned(4))) uint8_t aadBuf[DEMO_MAX_AAD] = { 0 };
+	__attribute__((aligned(4))) uint8_t keyBuf[32] = { 0 };
+	__attribute__((aligned(4))) uint8_t ivBuf[DEMO_IV_SZ] = { 0 };
+	__attribute__((aligned(4))) uint8_t tagBuf[DEMO_TAG_SZ] = { 0 };
+
+	int ptLen = snprintf((char *)ptBuf, sizeof(ptBuf),
+			"{\"src\":\"STM32\",\"temp_c\":%s%ld.%ld,\"vdda_mv\":%lu,\"raw\":%u,\"seq\":%lu}",
+			sign, (long)(absT / 10L), (long)(absT % 10L),
+			(unsigned long)vddaMv, (unsigned)rawTemp, (unsigned long)s_demo_seq);
+	int aadLen = snprintf((char *)aadBuf, sizeof(aadBuf),
+			"DEV=STM32U385;SEQ=%lu", (unsigned long)s_demo_seq);
+	if(ptLen <= 0 || (size_t)ptLen >= sizeof(ptBuf) || aadLen <= 0 || (size_t)aadLen >= sizeof(aadBuf)) {
+		send_err("demo", -21, "fmt_overflow");
+		return;
+	}
+
+	int actuallyEncrypted = 0;
+	uint32_t cyc = 0U;
+	uint32_t us = 0U;
+	size_t ivLenOut = 0U;
+	size_t tagLenOut = 0U;
+
+	if(wantEnc == 0 || faultFailOpen != 0) {
+		memcpy(ctBuf, ptBuf, (size_t)ptLen);
+		actuallyEncrypted = 0;
+	} else {
+		if(faultZeroKey != 0) {
+			memset(keyBuf, 0x00, keyLen);
+		} else if(sKeyHex != NULL && sKeyHex[0] != '\0') {
+			if(parse_hex_bytes(sKeyHex, keyBuf, keyLen) != 0) {
+				send_err("demo", -6, "bad_key");
+				return;
+			}
+		} else {
+			send_err("demo", -6, "missing_key");
+			return;
+		}
+
+		if(faultReuseIv != 0) {
+			memset(ivBuf, 0x00, sizeof(ivBuf));
+		} else if(demo_rng_fill(ivBuf, sizeof(ivBuf)) != 0) {
+			send_err("demo", -22, "rng_failed");
+			return;
+		}
+
+		uint32_t ovh = bench_timer_get_dwt_overhead();
+		int ret = -1;
+		uint32_t primask = __get_PRIMASK();
+		__disable_irq();
+		__DSB();
+		__ISB();
+		uint32_t u0 = bench_timer_TIM2_read();
+		uint32_t t0 = bench_timer_DWT_read();
+
+		if(isChaCha != 0) {
+			ret = wc_ChaCha20Poly1305_Encrypt(keyBuf, ivBuf, aadBuf, (word32)aadLen,
+					ptBuf, (word32)ptLen, ctBuf, tagBuf);
+		} else {
+			Aes aes;
+			int devId = (useHw != 0) ? STM32_HW_DEVID : INVALID_DEVID;
+			ret = wc_AesInit(&aes, NULL, devId);
+			if(ret == 0) {
+				ret = wc_AesGcmSetKey(&aes, keyBuf, (word32)keyLen);
+				if(ret == 0) {
+					ret = wc_AesGcmEncrypt(&aes, ctBuf, ptBuf, (word32)ptLen,
+							ivBuf, DEMO_IV_SZ, tagBuf, DEMO_TAG_SZ, aadBuf, (word32)aadLen);
+				}
+				wc_AesFree(&aes);
+			}
+		}
+
+		uint32_t t1 = bench_timer_DWT_read();
+		uint32_t u1 = bench_timer_TIM2_read();
+		__DSB();
+		__ISB();
+		__set_PRIMASK(primask);
+
+		memset(keyBuf, 0, sizeof(keyBuf));
+		if(ret != 0) {
+			send_err("demo", ret, "encrypt_failed");
+			return;
+		}
+
+		uint32_t rawCyc = t1 - t0;
+		cyc = (rawCyc > ovh) ? (rawCyc - ovh) : 0U;
+		us = u1 - u0;
+		ivLenOut = DEMO_IV_SZ;
+		tagLenOut = DEMO_TAG_SZ;
+		actuallyEncrypted = 1;
+	}
+
+	char ctHex[DEMO_MAX_PT * 2U + 1U];
+	char aadHex[DEMO_MAX_AAD * 2U + 1U];
+	char ivHex[DEMO_IV_SZ * 2U + 1U];
+	char tagHex[DEMO_TAG_SZ * 2U + 1U];
+	bytes_to_hex(ctBuf, (size_t)ptLen, ctHex);
+	bytes_to_hex(aadBuf, (size_t)aadLen, aadHex);
+	bytes_to_hex(ivBuf, ivLenOut, ivHex);
+	bytes_to_hex(tagBuf, tagLenOut, tagHex);
+
+	send_json_frame(
+			"{\"cmd\":\"demo\",\"status\":\"ok\",\"seq\":%lu,\"encrypted\":%d,"
+			"\"algo\":\"%s\",\"mode\":\"%s\",\"fault\":\"%s\","
+			"\"temp_x10\":%ld,\"vdda_mv\":%lu,\"raw_temp\":%u,\"raw_vref\":%u,"
+			"\"cyc\":%lu,\"us\":%lu,\"iv\":\"%s\",\"aad\":\"%s\",\"ct\":\"%s\",\"tag\":\"%s\"}",
+			(unsigned long)s_demo_seq, actuallyEncrypted, sAlgo, sMode, sFault,
+			(long)temp_x10, (unsigned long)vddaMv, (unsigned)rawTemp, (unsigned)rawVref,
+			(unsigned long)cyc, (unsigned long)us, ivHex, aadHex, ctHex, tagHex);
+}
+
 static void handle_command(char *line, uint8_t *ptBuf, uint8_t *workBuf, size_t bufCap) {
 	char *tok = strtok(line, " \t");
 	if(tok == NULL) {
@@ -316,6 +579,17 @@ static void handle_command(char *line, uint8_t *ptBuf, uint8_t *workBuf, size_t 
 				(unsigned long)st.max_cyc, (unsigned long)st.std_cyc_x100, (unsigned long)st.ovh_cyc,
 				(unsigned long)st.min_us, (unsigned long)st.med_us, (unsigned long)st.avg_us,
 				(unsigned long)st.max_us, (unsigned long)st.std_us_x100);
+		return;
+	}
+
+	if(strcmp(tok, "DEMO") == 0) {
+		/* Expected syntax: DEMO <PLAIN|ENC> <ALGO> <MODE> <FAULT> [KEY_HEX]. */
+		const char *sType = strtok(NULL, " \t");
+		const char *sAlgo = strtok(NULL, " \t");
+		const char *sMode = strtok(NULL, " \t");
+		const char *sFault = strtok(NULL, " \t");
+		const char *sKeyHex = strtok(NULL, " \t");
+		handle_demo_command(sType, sAlgo, sMode, sFault, sKeyHex);
 		return;
 	}
 

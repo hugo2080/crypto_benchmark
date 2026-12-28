@@ -18,6 +18,7 @@
 /* USER CODE END Header */
 /* Includes ------------------------------------------------------------------*/
 #include "main.h"
+#include "adc.h"
 #include "aes.h"
 #include "crc.h"
 #include "gpdma.h"
@@ -107,6 +108,7 @@ int main(void)
   MX_RNG_Init();
   MX_TIM2_Init();
   MX_CRC_Init();
+  MX_ADC1_Init();
   /* USER CODE BEGIN 2 */
 	setvbuf(stdout, NULL, _IONBF, 0);
 	bench_timer_init();
